@@ -243,7 +243,9 @@ bool CameraRaster::make_pipelines() {
       {3, V::Fragment, Entry::Storage}, {4, V::Fragment, Entry::Depth, A},
       {5, V::Fragment, Entry::Cmp}, {6, V::Fragment, Entry::Tex, A},
       {7, V::Fragment, Entry::Filt}, {8, V::Fragment, Entry::Tex}, {9, V::Fragment, Entry::Filt},
-      {19, V::Fragment, Entry::Tex}, {20, V::Fragment, Entry::Storage}, {22, V::Fragment, Entry::Tex, A}});
+      {19, V::Fragment, Entry::Tex}, {20, V::Fragment, Entry::Storage}, {22, V::Fragment, Entry::Tex, A},
+      {23, V::Fragment, Entry::Tex, A}, {10, V::Fragment, Entry::Storage},
+      {21, V::Fragment, Entry::Tex, A}});
   // The shadow pass writes the shadow maps: its group must not bind them.
   shadow_layout_ = make_layout(dev, "raster shadow", {
       {0, VF, Entry::Uniform}, {1, VF, Entry::Uniform}, {2, VF, Entry::UnfTex}});
@@ -257,6 +259,9 @@ bool CameraRaster::make_pipelines() {
       {16, V::Compute, Entry::StoreTex, A, kOutFormats[1]},
       {17, V::Compute, Entry::StoreTex, A, kOutFormats[2]},
       {18, V::Compute, Entry::StoreTex, A, seg_format_}});
+  blur_layout_ = make_layout(dev, "raster blur", {
+      {1, V::Compute, Entry::Uniform}, {12, V::Compute, Entry::UnfTex, A},
+      {24, V::Compute, Entry::StoreTex, A, wgpu::TextureFormat::RGBA16Float}});
 
   wgpu::PipelineLayoutDescriptor pld{};
   pld.bindGroupLayoutCount = 1;
@@ -266,6 +271,8 @@ bool CameraRaster::make_pipelines() {
   auto shadow_pl = dev.CreatePipelineLayout(&pld);
   pld.bindGroupLayouts = &compute_layout_;
   auto compute_pl = dev.CreatePipelineLayout(&pld);
+  pld.bindGroupLayouts = &blur_layout_;
+  auto blur_pl = dev.CreatePipelineLayout(&pld);
 
   wgpu::VertexAttribute va[4] = {};
   va[0] = {nullptr, wgpu::VertexFormat::Float32x3, 0, 0};
@@ -314,12 +321,95 @@ bool CameraRaster::make_pipelines() {
     pd.fragment = &fs;
     main_pipe_[k] = dev.CreateRenderPipeline(&pd);
   }
+  // Transmissive triangles (see camera_raster.wgsl, shade_t): z-tested
+  // against the opaque depth; the multiply and add passes do not write it,
+  // the depth + label pass (last) does.
+  {
+    wgpu::DepthStencilState tds = ds;
+    tds.depthWriteEnabled = false;
+    wgpu::BlendState mul{}, add{};
+    mul.color = {wgpu::BlendOperation::Add, wgpu::BlendFactor::Zero, wgpu::BlendFactor::Src};
+    mul.alpha = {wgpu::BlendOperation::Add, wgpu::BlendFactor::Zero, wgpu::BlendFactor::One};
+    add.color = {wgpu::BlendOperation::Add, wgpu::BlendFactor::One, wgpu::BlendFactor::One};
+    add.alpha = {wgpu::BlendOperation::Add, wgpu::BlendFactor::Zero, wgpu::BlendFactor::One};
+    for (int k = 0; k < 2; ++k) {   // [0] radiance only, [1] radiance + depth + label
+      for (int which = 0; which < 3; ++which) {   // mul, add, geometry
+        if (which == 2 && k == 0) {   // geometry-only pass: depth + label targets
+          std::vector<wgpu::ColorTargetState> ct = {{nullptr, wgpu::TextureFormat::R32Float},
+                                                    {nullptr, seg_format_}};
+          wgpu::FragmentState fs{};
+          fs.module = sm;
+          fs.entryPoint = "fs_geo";
+          fs.targetCount = ct.size();
+          fs.targets = ct.data();
+          wgpu::RenderPipelineDescriptor pd = sp;
+          pd.label = "raster transmissive geometry";
+          pd.layout = render_pl;
+          pd.vertex.entryPoint = "vs_main";
+          pd.depthStencil = &ds;
+          pd.fragment = &fs;
+          tgeo_pipe_[0] = dev.CreateRenderPipeline(&pd);
+          continue;
+        }
+        std::vector<wgpu::ColorTargetState> ct;
+        wgpu::ColorTargetState rad{nullptr, wgpu::TextureFormat::RGBA16Float};
+        if (which == 0) rad.blend = &mul;
+        if (which == 1) rad.blend = &add;
+        if (which == 2) rad.writeMask = wgpu::ColorWriteMask::None;
+        ct.push_back(rad);
+        if (k == 1) {
+          wgpu::ColorTargetState z{nullptr, wgpu::TextureFormat::R32Float};
+          wgpu::ColorTargetState sg{nullptr, seg_format_};
+          if (which != 2) z.writeMask = sg.writeMask = wgpu::ColorWriteMask::None;
+          ct.push_back(z);
+          ct.push_back(sg);
+        }
+        wgpu::FragmentState fs{};
+        fs.module = sm;
+        fs.entryPoint = which == 0 ? "fs_tmul" : which == 1 ? "fs_tadd" : "fs_tgeo_all";
+        fs.targetCount = ct.size();
+        fs.targets = ct.data();
+        wgpu::RenderPipelineDescriptor pd = sp;
+        pd.label = "raster transmissive";
+        pd.layout = render_pl;
+        pd.vertex.entryPoint = "vs_main";
+        pd.depthStencil = which == 2 ? &ds : &tds;
+        pd.fragment = &fs;
+        auto pipe = dev.CreateRenderPipeline(&pd);
+        if (which == 0) tmul_pipe_[k] = pipe;
+        if (which == 1) tadd_pipe_[k] = pipe;
+        if (which == 2) tgeo_pipe_[1] = pipe;
+      }
+    }
+  }
   wgpu::ComputePipelineDescriptor cd{};
   cd.label = "raster remap";
   cd.layout = compute_pl;
   cd.compute.module = sm;
   cd.compute.entryPoint = "cs_remap";
   remap_pipe_ = dev.CreateComputePipeline(&cd);
+  {
+    wgpu::BlendState over{};
+    over.color = {wgpu::BlendOperation::Add, wgpu::BlendFactor::OneMinusDstAlpha, wgpu::BlendFactor::One};
+    over.alpha = {wgpu::BlendOperation::Add, wgpu::BlendFactor::One, wgpu::BlendFactor::Zero};
+    wgpu::ColorTargetState ct{nullptr, wgpu::TextureFormat::RGBA16Float, &over};
+    wgpu::FragmentState fs{};
+    fs.module = sm;
+    fs.entryPoint = "fs_resolve";
+    fs.targetCount = 1;
+    fs.targets = &ct;
+    wgpu::RenderPipelineDescriptor pd{};
+    pd.label = "raster background resolve";
+    pd.layout = render_pl;
+    pd.vertex.module = sm;
+    pd.vertex.entryPoint = "vs_full";
+    pd.fragment = &fs;
+    resolve_pipe_ = dev.CreateRenderPipeline(&pd);
+  }
+  cd.label = "raster blur";
+  cd.layout = blur_pl;
+  cd.compute.entryPoint = "cs_blur";
+  blur_pipe_ = dev.CreateComputePipeline(&cd);
   std::string err = gpu_.pop_error_scope();
   if (!err.empty()) {
     std::fprintf(stderr, "[rillfacet] camera raster pipelines: %s\n", err.c_str());
@@ -343,6 +433,20 @@ bool CameraRaster::set_geometry(const float* verts, uint32_t nv, const uint32_t*
   for (uint32_t b = 0; b < bodies; ++b) {
     first_index_[b] = ranges[2 * b];
     index_count_[b] = ranges[2 * b + 1];
+  }
+  t_first_index_.assign(bodies, 0);
+  t_index_count_.assign(bodies, 0);
+  transmissive_ = false;
+  return true;
+}
+
+bool CameraRaster::set_transmissive(const uint32_t* ranges, uint32_t bodies) {
+  if (bodies != bodies_) return false;
+  transmissive_ = false;
+  for (uint32_t b = 0; b < bodies; ++b) {
+    t_first_index_[b] = ranges[2 * b];
+    t_index_count_[b] = ranges[2 * b + 1];
+    transmissive_ = transmissive_ || t_index_count_[b] > 0;
   }
   return true;
 }
@@ -531,6 +635,9 @@ int CameraRaster::add_view(const RasterViewConfig& c, const float* remap) {
   if (c.outputs & (kRasterRgb | kRasterLinear)) {
     v.rad = make_texture(dev, wgpu::TextureFormat::RGBA16Float, c.proxy_width, PH, v.L, RA, "proxy radiance");
     v.rad_v = layer_views(v.rad, v.L);
+    v.rad_blur = make_texture(dev, wgpu::TextureFormat::RGBA16Float, c.proxy_width, PH, v.L,
+                              wgpu::TextureUsage::StorageBinding | wgpu::TextureUsage::TextureBinding,
+                              "proxy radiance, blurred");
   }
   if (c.outputs & (kRasterDepth | kRasterSeg)) {
     v.depth = make_texture(dev, wgpu::TextureFormat::R32Float, c.proxy_width, PH, v.L, RA, "proxy depth");
@@ -589,7 +696,9 @@ void CameraRaster::make_groups(View& v) {
         buf(0, frame_), buf(1, s.uniform), tex(2, pose_view), buf(3, mats_),
         tex(4, array_view(v.shadow ? v.shadow : dummy_shadow_)), smp(5, cmp_),
         tex(6, array_view(base_tex_)), smp(7, repeat_), tex(8, env_tex_.CreateView()), smp(9, clamp_),
-        tex(19, brdf_lut_.CreateView()), buf(20, solid_), tex(22, array_view(normal_tex_))};
+        tex(19, brdf_lut_.CreateView()), buf(20, solid_), tex(22, array_view(normal_tex_)),
+        tex(23, array_view(v.rad_blur ? v.rad_blur : dummy_rad_)), buf(10, lens_),
+        tex(21, array_view(bg_tex_))};
     wgpu::BindGroupDescriptor d{};
     d.layout = render_layout_;
     d.entryCount = r.size();
@@ -610,6 +719,14 @@ void CameraRaster::make_groups(View& v) {
     d.entryCount = cpt.size();
     d.entries = cpt.data();
     s.compute_group = dev.CreateBindGroup(&d);
+    if (v.rad_blur) {
+      std::vector<wgpu::BindGroupEntry> bl = {buf(1, s.uniform), tex(12, array_view(v.rad)),
+                                               tex(24, array_view(v.rad_blur))};
+      d.layout = blur_layout_;
+      d.entryCount = bl.size();
+      d.entries = bl.data();
+      s.blur_group = dev.CreateBindGroup(&d);
+    }
   }
 }
 
@@ -672,13 +789,18 @@ bool CameraRaster::launch(int view, int set, uint32_t e0, uint32_t n, uint64_t p
     if (o.shared && !o.shared->begin(false)) return false;
 
   auto enc = gpu_.device.CreateCommandEncoder();
-  auto draw_bodies = [&](wgpu::RenderPassEncoder& p, uint32_t first_env, uint32_t count,
-                         const wgpu::BindGroup& group) {
+  auto draw_ranges = [&](wgpu::RenderPassEncoder& p, uint32_t first_env, uint32_t count,
+                         const wgpu::BindGroup& group, const std::vector<uint32_t>& first,
+                         const std::vector<uint32_t>& cnt) {
     p.SetVertexBuffer(0, vbuf_);
     p.SetIndexBuffer(ibuf_, wgpu::IndexFormat::Uint32);
     p.SetBindGroup(0, group);
     for (uint32_t b = 0; b < v.bodies; ++b)
-      if (index_count_[b]) p.DrawIndexed(index_count_[b], count, first_index_[b], 0, b * n + first_env);
+      if (cnt[b]) p.DrawIndexed(cnt[b], count, first[b], 0, b * n + first_env);
+  };
+  auto draw_bodies = [&](wgpu::RenderPassEncoder& p, uint32_t first_env, uint32_t count,
+                         const wgpu::BindGroup& group) {
+    draw_ranges(p, first_env, count, group, first_index_, index_count_);
   };
   if (shadows_ && v.shadow) {
     for (uint32_t l = 0; l * v.Ts < n; ++l) {
@@ -717,7 +839,7 @@ bool CameraRaster::launch(int view, int set, uint32_t e0, uint32_t n, uint64_t p
     wgpu::RenderPassDepthStencilAttachment da{};
     da.view = v.zbuf_v[l];
     da.depthLoadOp = wgpu::LoadOp::Clear;
-    da.depthStoreOp = wgpu::StoreOp::Discard;
+    da.depthStoreOp = transmissive_ ? wgpu::StoreOp::Store : wgpu::StoreOp::Discard;
     da.depthClearValue = 1.0f;
     wgpu::RenderPassDescriptor rp{};
     rp.label = "raster main";
@@ -728,6 +850,70 @@ bool CameraRaster::launch(int view, int set, uint32_t e0, uint32_t n, uint64_t p
     p.SetPipeline(main_pipe_[rad && geo ? 2 : geo ? 1 : 0]);
     draw_bodies(p, l * v.T, std::min(v.T, n - l * v.T), s.render_group);
     p.End();
+  }
+  if (transmissive_) {
+    if (rad) {
+      for (uint32_t l = 0; l * v.T < n; ++l) {
+        wgpu::RenderPassColorAttachment a{};
+        a.view = v.rad_v[l];
+        a.loadOp = wgpu::LoadOp::Load;
+        a.storeOp = wgpu::StoreOp::Store;
+        wgpu::RenderPassDescriptor rp{};
+        rp.label = "raster background resolve";
+        rp.colorAttachmentCount = 1;
+        rp.colorAttachments = &a;
+        auto p = enc.BeginRenderPass(&rp);
+        p.SetPipeline(resolve_pipe_);
+        p.SetBindGroup(0, s.render_group);
+        p.Draw(3, 1, 0, l);
+        p.End();
+      }
+      wgpu::ComputePassDescriptor cp{};
+      cp.label = "raster blur";
+      auto p = enc.BeginComputePass(&cp);
+      p.SetPipeline(blur_pipe_);
+      p.SetBindGroup(0, s.blur_group);
+      p.DispatchWorkgroups(div_up(c.proxy_width, 8), div_up(c.proxy_height, 8), n);
+      p.End();
+    }
+    for (uint32_t l = 0; l * v.T < n; ++l) {
+      std::vector<wgpu::RenderPassColorAttachment> ca;
+      auto attach = [&ca](const wgpu::TextureView& view) {
+        wgpu::RenderPassColorAttachment a{};
+        a.view = view;
+        a.loadOp = wgpu::LoadOp::Load;
+        a.storeOp = wgpu::StoreOp::Store;
+        ca.push_back(a);
+      };
+      if (rad) attach(v.rad_v[l]);
+      if (geo) {
+        attach(v.depth_v[l]);
+        attach(v.seg_v[l]);
+      }
+      wgpu::RenderPassDepthStencilAttachment da{};
+      da.view = v.zbuf_v[l];
+      da.depthLoadOp = wgpu::LoadOp::Load;
+      da.depthStoreOp = wgpu::StoreOp::Discard;
+      wgpu::RenderPassDescriptor rp{};
+      rp.label = "raster transmissive";
+      rp.colorAttachmentCount = ca.size();
+      rp.colorAttachments = ca.data();
+      rp.depthStencilAttachment = &da;
+      auto p = enc.BeginRenderPass(&rp);
+      const uint32_t e0l = l * v.T, nl = std::min(v.T, n - l * v.T);
+      const int k = geo ? 1 : 0;
+      if (rad) {
+        p.SetPipeline(tmul_pipe_[k]);
+        draw_ranges(p, e0l, nl, s.render_group, t_first_index_, t_index_count_);
+        p.SetPipeline(tadd_pipe_[k]);
+        draw_ranges(p, e0l, nl, s.render_group, t_first_index_, t_index_count_);
+      }
+      if (geo) {
+        p.SetPipeline(tgeo_pipe_[rad ? 1 : 0]);
+        draw_ranges(p, e0l, nl, s.render_group, t_first_index_, t_index_count_);
+      }
+      p.End();
+    }
   }
   {
     wgpu::ComputePassDescriptor cp{};

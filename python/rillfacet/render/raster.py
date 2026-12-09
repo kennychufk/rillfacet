@@ -301,6 +301,7 @@ class RasterRenderer(Renderer):
 
     def _build(self):
         verts, idx, ranges, spheres = [], [], [], []
+        tranges = []
         tex_layers, tex_index = [], {}
         nrm_layers, nrm_index = [], {}
         nb = slots = nv = nt = rows = 0
@@ -315,6 +316,14 @@ class RasterRenderer(Renderer):
                 M = len(m.materials)
             else:
                 slot_t, M = tri_body, B
+            # each body's opaque triangles first, its transmissive ones last
+            trans_slot = np.array([getattr(mat, "transmissive", False)
+                                   for mat in m.materials], bool)
+            tri_t = (trans_slot[slot_t] if m.materials
+                     else np.zeros(len(tris), bool))
+            order = np.lexsort((tri_t, tri_body))
+            tris, slot_t, tri_t = tris[order], slot_t[order], tri_t[order]
+            n_trans = np.bincount(tri_body[tri_t], minlength=B)   # tri_body is sorted
             # one vertex per (vertex, slot): a slot is a flat attribute
             key = tris * M + slot_t[:, None]
             uk, inv = np.unique(key.ravel(), return_inverse=True)
@@ -337,7 +346,9 @@ class RasterRenderer(Renderer):
             idx.append((inv.reshape(-1, 3) + nv).astype(np.uint32))
             off = m.body_triangle_offsets
             for b in range(B):
-                ranges.append((3 * (nt + off[b]), 3 * (off[b + 1] - off[b])))
+                no = off[b + 1] - off[b] - n_trans[b]
+                ranges.append((3 * (nt + off[b]), 3 * no))
+                tranges.append((3 * (nt + off[b] + no), 3 * n_trans[b]))
             # body bounding spheres (local), for the shadow box
             vb = m.vertex_body
             for b in range(B):
@@ -378,6 +389,9 @@ class RasterRenderer(Renderer):
                else np.zeros(0, np.uint32))
         self._r.set_geometry(verts, idx, np.asarray(ranges, np.uint32)
                              .reshape(-1, 2))
+        tranges = np.asarray(tranges, np.uint32).reshape(-1, 2)
+        if tranges[:, 1].any():
+            self._r.set_transmissive(tranges)
         self._body_spheres = np.asarray(spheres, np.float32).reshape(-1, 4)
         if tex_layers:
             self._r.set_textures(self._texture_mips(tex_layers))
@@ -566,7 +580,7 @@ class RasterRenderer(Renderer):
 
     def _write_materials(self, I):
         # per slot: linear base color, roughness, metallic, texture layer,
-        # solid row, bump, normal map layer, its scale, 2 spare
+        # solid row, bump, normal map layer, its scale, transmission, 1 spare
         mats = np.zeros((I, max(self._slots, 1), 12), np.float32)
         mats[..., 5:7] = -1.0
         mats[..., 8] = -1.0
@@ -581,6 +595,8 @@ class RasterRenderer(Renderer):
                 mats[:, s0:s0 + M, :3] = srgb_to_linear(m.material_base_color)
                 mats[:, s0:s0 + M, 3] = m.material_roughness
                 mats[:, s0:s0 + M, 4] = m.material_metallic
+                mats[:, s0:s0 + M, 10] = getattr(
+                    m, "material_transmission", 0.0)
                 if m.name in self._solid:
                     r0, solid = self._solid[m.name]
                     slots, rr = render_rows(m)

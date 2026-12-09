@@ -196,12 +196,23 @@ class Material:
     default) leaves that instance to the solid texture (when
     ``solid_texture`` is also set) or the ordinary material, so one slot
     can be plain, solid- or UV-textured per instance. Its triangles need
-    UVs (:attr:`RigidMesh.slot_has_uvs`)."""
+    UVs (:attr:`RigidMesh.slot_has_uvs`).
+
+    ``transmission`` (0..1, > 0 makes the slot TRANSMISSIVE): a thin-walled
+    dielectric sheet (IOR 1.5, light passes without bending), glTF's
+    ``KHR_materials_transmission`` + ``thinWalled``. Of the light the wall
+    does not reflect (Fresnel), ``transmission`` passes through tinted by
+    the base color, scattered in proportion to the roughness (frosted:
+    a blur of what lies behind); the rest is the diffuse lobe. Per instance
+    in :attr:`RigidMesh.material_transmission` (``set_materials(
+    transmission=...)``; 0 there draws that instance opaque). The raster,
+    Mitsuba and Cycles backends render it; transmissive triangles cast no
+    shadow in the raster backend, and the viewers draw them opaque."""
 
     def __init__(self, name, base_color=(0.8, 0.8, 0.8), metallic=0.0,
                  roughness=0.5, base_color_texture=None, solid_texture=False,
                  bump=False, uv_texture=False, normal_texture=None,
-                 normal_scale=1.0):
+                 normal_scale=1.0, transmission=0.0):
         self.name = str(name)
         self.base_color = _rgb(base_color)
         self.metallic, self.roughness = float(metallic), float(roughness)
@@ -217,6 +228,7 @@ class Material:
                              "uv_texture=True")
         self.normal_texture = normal_texture
         self.normal_scale = float(normal_scale)
+        self.transmission = float(np.clip(transmission, 0.0, 1.0))
         if self.procedurally_textured and normal_texture is not None:
             raise ValueError("Material: solid_texture / uv_texture or "
                              "normal_texture, not both (use bump)")
@@ -237,7 +249,14 @@ class Material:
         if self.normal_texture is not None:
             d.update(normal_texture=ref(self.normal_texture),
                      normal_scale=self.normal_scale)
+        if self.transmission > 0:
+            d["transmission"] = self.transmission
         return d
+
+    @property
+    def transmissive(self) -> bool:
+        """A thin-walled transmissive slot (``transmission`` > 0)."""
+        return self.transmission > 0
 
     def __repr__(self):
         kinds = [k for k, on in (("solid texture", self.solid_texture),
@@ -348,6 +367,9 @@ class RigidMesh(_Object):
             [m.metallic for m in self.materials], np.float32), (I, 1))
         self.material_roughness = np.tile(np.asarray(
             [m.roughness for m in self.materials], np.float32), (I, 1))
+        #: ``[instances, M]`` transmission (read on transmissive slots only)
+        self.material_transmission = np.tile(np.asarray(
+            [m.transmission for m in self.materials], np.float32), (I, 1))
         #: ``[instances, M, K]`` solid texture parameters (rows of every
         #: slot; read for the solid-texture ones), None without
         #: solid-texture materials
@@ -428,10 +450,12 @@ class RigidMesh(_Object):
 
     def set_materials(self, base_color=None, metallic=None,
                       roughness=None, solid_texture=None,
-                      uv_texture=None) -> None:
+                      uv_texture=None, transmission=None) -> None:
         """Per-instance material parameters: ``base_color`` broadcasts to
         ``[instances, M, 3]`` (sRGB), ``metallic`` / ``roughness`` to
-        ``[instances, M]``, ``solid_texture`` (parameter rows of
+        ``[instances, M]`` (so does ``transmission``, used on the
+        slots made with ``Material(transmission > 0)``), ``solid_texture``
+        (parameter rows of
         :mod:`rillfacet.solid_texture`, e.g. ``solid_texture.sample_params(
         rng, (E, M))``) and ``uv_texture`` (rows of
         :mod:`rillfacet.uv_texture`) to ``[instances, M, K]``; None keeps
@@ -461,6 +485,9 @@ class RigidMesh(_Object):
         if roughness is not None:
             self.material_roughness = np.ascontiguousarray(np.broadcast_to(
                 _host(roughness), (I, M)))
+        if transmission is not None:
+            self.material_transmission = np.ascontiguousarray(np.broadcast_to(
+                _host(transmission), (I, M)), dtype=np.float32)
         self._changed("materials")
 
     def state(self):
@@ -488,6 +515,8 @@ class RigidMesh(_Object):
                           material_base_color=self.material_base_color,
                           material_metallic=self.material_metallic,
                           material_roughness=self.material_roughness)
+            if any(m.transmissive for m in self.materials):
+                arrays["material_transmission"] = self.material_transmission
             if self.material_solid_texture is not None:
                 arrays["material_solid_texture"] = self.material_solid_texture
             if self.material_uv_texture is not None:

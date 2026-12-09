@@ -67,8 +67,11 @@ class _Group:
     instances."""
 
     def __init__(self, mesh, sid, tri_idx, slot, torch, dev,
-                 solid_texture=False, bump=False, flip_normal_y=False):
+                 solid_texture=False, bump=False, flip_normal_y=False,
+                 transmissive=False):
         tris = mesh.triangles[tri_idx].astype(np.int64)
+        # thin-walled transmissive slots (principledthin, see _make_mesh)
+        self.transmissive = bool(transmissive)
         gv, inv = np.unique(tris.ravel(), return_inverse=True)
         # slot: the UV-mapped material slot (a base color texture and / or a
         # normal map) or None
@@ -180,8 +183,22 @@ class MitsubaRenderer(Renderer):
                     for bump in (False, True)]
             tri_slot = (m.triangle_material if m.triangle_material is not None
                         else np.zeros(len(m.triangles), np.int32))
-            flat = np.nonzero(~np.isin(tri_slot, textured + sum(solid, [])))[0]
+            # transmissive slots: untextured only (a texture or solid /
+            # UV texture on one is drawn opaque, warned)
+            trans = [i for i, mat in enumerate(m.materials)
+                     if getattr(mat, "transmissive", False)
+                     and i not in textured and not mat.procedurally_textured]
+            if any(getattr(mat, "transmissive", False)
+                   and (i in textured or mat.procedurally_textured)
+                   for i, mat in enumerate(m.materials)):
+                warnings.warn(f"rigid mesh {m.name!r}: textured "
+                              "transmissive materials are drawn opaque")
+            flat = np.nonzero(~np.isin(tri_slot, textured + sum(solid, [])
+                                       + trans))[0]
             parts = [(flat, None, None, False)] if len(flat) else []
+            if trans:
+                parts.append((np.nonzero(np.isin(tri_slot, trans))[0],
+                              None, "transmissive", False))
             parts += [(np.nonzero(np.isin(tri_slot, sl))[0], None, bump, False)
                       for bump, sl in zip((False, True), solid) if sl]
             for s in textured:
@@ -200,9 +217,12 @@ class MitsubaRenderer(Renderer):
             for gi, (tri_idx, slot, bump, flip) in enumerate(parts):
                 if not len(tri_idx):
                     continue
+                tr = bump == "transmissive"
                 g = _Group(m, f"m{mi_idx}_{_sid(m.name)}_{gi}", tri_idx, slot,
-                           torch, self.dev, solid_texture=bump is not None,
-                           bump=bool(bump), flip_normal_y=flip)
+                           torch, self.dev,
+                           solid_texture=bump is not None and not tr,
+                           bump=bool(bump) and not tr, flip_normal_y=flip,
+                           transmissive=tr)
                 d[g.sid] = self._make_mesh(g, m, bases[m.name])
                 groups.append(g)
             self._groups[m.name] = groups
@@ -252,6 +272,8 @@ class MitsubaRenderer(Renderer):
                                    np.zeros(3 * I * g.nt, np.float32))
             mesh.add_attribute("face_rough", 1, np.zeros(I * g.nt, np.float32))
         mesh.add_attribute("face_metal", 1, np.zeros(I * g.nt, np.float32))
+        if g.transmissive:
+            mesh.add_attribute("face_trans", 1, np.zeros(I * g.nt, np.float32))
         p = mi.traverse(mesh)
         p["vertex_positions"] = mi.Float(np.tile(
             g.local.cpu().numpy(), (I, 1)).ravel())
@@ -265,6 +287,17 @@ class MitsubaRenderer(Renderer):
         p.update()
         if g.solid_texture:
             mesh.set_bsdf(self._solid_texture_bsdf(g, m))
+            return mesh
+        if g.transmissive:
+            # Mitsuba's thin principled BSDF: a thin dielectric sheet, its
+            # rough specular transmission tinted by the base color, the
+            # diffuse lobe weighted by 1 - spec_trans (two-sided itself)
+            mesh.set_bsdf(mi.load_dict({
+                "type": "principledthin",
+                "base_color": {"type": "mesh_attribute", "name": "face_color"},
+                "roughness": {"type": "mesh_attribute", "name": "face_rough"},
+                "spec_trans": {"type": "mesh_attribute", "name": "face_trans"},
+                "eta": 1.5}))
             return mesh
         if not g.base_texture:
             base = {"type": "mesh_attribute", "name": "face_color"}
@@ -431,6 +464,9 @@ class MitsubaRenderer(Renderer):
                 np.ascontiguousarray(rough, np.float32).ravel())
         p[self._key(g.sid, "face_metal")] = mi.Float(
             np.ascontiguousarray(metal, np.float32).ravel())
+        if g.transmissive:
+            p[self._key(g.sid, "face_trans")] = mi.Float(np.ascontiguousarray(
+                m.material_transmission[:, g.tri_slot], np.float32).ravel())
 
     # -- rays -----------------------------------------------------------------
 

@@ -4,6 +4,14 @@
 //   vs_main + fs_rgb/fs_geo/fs_all  the env's pinhole proxy (radiance, z-depth, label)
 //   cs_remap                      proxy -> distorted output + background + sensor
 //                                 (background: the env's panorama, else the sky)
+//   vs_full + fs_resolve          (with transmissive triangles) the background
+//                                 into the proxy radiance, before them
+//   cs_blur                       the opaque proxy radiance, blurred (what a
+//                                 hazy transmissive wall scatters)
+//   vs_main + fs_tmul / fs_tadd / fs_tgeo*  thin-walled transmissive triangles,
+//                                 after the opaque ones (see shade_t)
+// The proxy radiance's alpha is the coverage (the background shows through
+// 1 - alpha); with transmissive triangles fs_resolve fills it in first.
 // Instances are body * n + env (n = envs in the chunk); env e's tile is row
 // e % T of layer e / T. SEG_FORMAT / SEG_NONE are substituted at load
 // (r16uint / 0xffffu, or r32uint / 0xffffffffu). Solid (3D) textures:
@@ -50,7 +58,7 @@ struct View {
 
 // Linear base color, roughness; metallic, texture layer (-1 = none), solid
 // texture row (-1 = none), its bump (0 / 1); normal map layer (-1 = none),
-// its scale, 2 spare.
+// its scale, transmission (transmissive triangles only), 1 spare.
 struct Mat { c: vec4f, p: vec4f, n: vec4f };
 @group(0) @binding(3) var<storage, read> mats: array<Mat>;
 // Solid texture parameter rows (linear colors), [envs * solid slots].
@@ -294,6 +302,12 @@ fn normal_mapped(N: vec3f, t: vec3f, k: f32, dpx: vec3f, dpy: vec3f, dux: vec2f,
 // with retro-reflection, GGX (alpha = roughness^2) with separable Smith
 // masking and Schlick's Fresnel toward the base color for metals.
 fn shade(i: FIn, front: bool) -> vec3f {
+  return shade_k(i, front, 1.0).rgb;
+}
+
+// shade() with the diffuse lobe scaled by kd (a transmissive wall's
+// 1 - transmission); w = the surface's roughness after any texture.
+fn shade_k(i: FIn, front: bool, kd: f32) -> vec4f {
   let m = mats[(view.chunk.x + i.ids.y) * view.chunk.w + i.ids.x];
   let layer = i32(m.p.y);
   let tex = textureSample(base_tex, repeat_lin, i.uv, max(layer, 0));
@@ -362,7 +376,7 @@ fn shade(i: FIn, front: bool) -> vec3f {
     let Fi = schlick_weight(NdL);
     let rr = 2.0 * rough * LdH * LdH;
     let burley = (1.0 - 0.5 * Fi) * (1.0 - 0.5 * Fo) + rr * (Fo + Fi + Fo * Fi * (rr - 1.0));
-    let diff = (1.0 - metal) * base / PI * burley;
+    let diff = (1.0 - metal) * base / PI * burley * kd;
     var vis = 1.0;
     if (l == 0u && frame.misc.z > 0.0) { vis = lit(i.wp, N, i.ids.y); }
     c += (diff + spec) * NdL * frame.col[l].rgb * vis;
@@ -370,7 +384,7 @@ fn shade(i: FIn, front: bool) -> vec3f {
   // Uniform sky: exactly the BRDF's directional albedo (no occlusion).
   let alb = albedo(NdV, rough);
   let fe = F0 * alb.x + alb.y;
-  let diffuse_albedo = base * (1.0 - metal) * alb.z;
+  let diffuse_albedo = base * (1.0 - metal) * alb.z * kd;
   c += frame.ambient.rgb * (diffuse_albedo + fe);
   if (frame.ambient.w > 0.0) {
     c += diffuse_albedo / PI * sh_irradiance(N);
@@ -378,7 +392,100 @@ fn shade(i: FIn, front: bool) -> vec3f {
     let lod = sqrt(rough) * (frame.misc.x - 1.0);
     c += textureSampleLevel(env_tex, clamp_lin, env_uv(R), lod).rgb * frame.ambient.w * fe;
   }
-  return c;
+  return vec4f(c, rough);
+}
+
+// ---- thin-walled transmission -------------------------------------------------
+//
+// A transmissive slot is a thin dielectric sheet (IOR 1.5, no bending): of
+// the light the wall does not reflect (Schlick, F0 = 0.04), a fraction
+// `transmission` passes through, tinted by the base color; haze = roughness
+// of that is scattered (here: the blurred background, rad_blur) and the
+// rest passes straight (the multiply pass); the remaining 1 - transmission
+// is the ordinary diffuse lobe. The multiply and add passes commute, so
+// overlapping walls (both sides of a tube) need no sorting.
+
+@group(0) @binding(23) var rad_blur: texture_2d_array<f32>;
+
+struct FInP {
+  @builtin(position) pos: vec4f,
+  @location(0) wp: vec3f,
+  @location(1) n: vec3f,
+  @location(2) uv: vec2f,
+  @location(3) z: f32,
+  @location(4) @interpolate(flat) ids: vec4u,
+  @location(5) @interpolate(flat) cam: vec3f,
+  @location(6) lp: vec3f,
+  @location(7) @interpolate(flat) bq: vec4f,
+};
+
+fn fin(i: FInP) -> FIn {
+  return FIn(i.wp, i.n, i.uv, i.z, i.ids, i.cam, i.lp, i.bq);
+}
+
+struct TWall { mul: vec3f, add: vec3f };
+
+fn shade_t(ip: FInP, front: bool) -> TWall {
+  let i = fin(ip);
+  let m = mats[(view.chunk.x + i.ids.y) * view.chunk.w + i.ids.x];
+  let tr = clamp(m.n.z, 0.0, 1.0);
+  let layer = i32(m.p.y);
+  let tex = textureSample(base_tex, repeat_lin, i.uv, max(layer, 0));
+  let tint = select(m.c.rgb, m.c.rgb * tex.rgb, layer >= 0);
+  let c = shade_k(i, front, 1.0 - tr);
+  let rough = clamp(c.w, 0.03, 1.0);
+  let a2 = rough * rough * rough * rough;
+  // the share of the background seen blurred: the GGX lobe's width
+  let haze = clamp(4.0 * rough * rough, 0.0, 1.0);
+  let V = normalize(i.cam - i.wp);
+  let face = cross(dpdx(i.wp), dpdy(i.wp));
+  var N = select(normalize(face) * select(1.0, -1.0, front), normalize(i.n), dot(i.n, i.n) > 1e-12);
+  N = select(N, -N, dot(N, V) < 0.0);                         // toward the viewer
+  let NdV = max(dot(N, V), 1e-4);
+  let F = 0.04 + 0.96 * schlick_weight(NdV);
+  let through = tr * (1.0 - F) * tint;
+  // Lights behind the wall: a thin sheet's rough transmission is the GGX
+  // reflection lobe with the light mirrored through the sheet (straight
+  // through = the mirror direction), the far side's shadow for light 0.
+  var lt = vec3f(0.0);
+  let gv = smith_g1(NdV, a2);
+  let nd = u32(frame.misc.y);
+  for (var l = 0u; l < nd; l++) {
+    let L = frame.dir[l].xyz;
+    let NdLb = dot(N, L);
+    if (NdLb >= 0.0) { continue; }
+    let Lm = L - 2.0 * NdLb * N;
+    let NdL = -NdLb;
+    let Hm = normalize(Lm + V);
+    let NdH = max(dot(N, Hm), 0.0);
+    let dd = NdH * NdH * (a2 - 1.0) + 1.0;
+    let D = a2 / (PI * dd * dd);
+    let G = gv * smith_g1(NdL, a2);
+    let Fl = 0.04 + 0.96 * schlick_weight(NdL);
+    var vis = 1.0;
+    if (l == 0u && frame.misc.z > 0.0) { vis = lit(i.wp, -N, i.ids.y); }
+    lt += D * G / (4.0 * NdV) * (1.0 - Fl) * frame.col[l].rgb * vis;
+  }
+  let dims = vec2f(textureDimensions(rad_blur).xy);
+  let e = i.ids.y;
+  let blur = textureSampleLevel(rad_blur, clamp_lin, ip.pos.xy / dims, e / view.tiles.x, 0.0).rgb;
+  return TWall(through * (1.0 - haze), c.rgb + through * haze * blur + tr * tint * lt);
+}
+
+@fragment fn fs_tmul(i: FInP, @builtin(front_facing) front: bool) -> FRgb {
+  let t = shade_t(i, front);
+  return FRgb(vec4f(t.mul, 1.0));
+}
+
+@fragment fn fs_tadd(i: FInP, @builtin(front_facing) front: bool) -> FRgb {
+  let t = shade_t(i, front);
+  return FRgb(vec4f(t.add, 1.0));
+}
+
+struct FGeo12 { @location(1) z: f32, @location(2) s: u32 };
+
+@fragment fn fs_tgeo_all(i: FIn) -> FGeo12 {
+  return FGeo12(i.z, i.ids.z);
 }
 
 struct FRgb { @location(0) c: vec4f };
@@ -550,4 +657,67 @@ fn cs_remap(@builtin(global_invocation_id) g: vec3u) {
     if ((outputs & 4u) != 0u) { textureStore(out_depth, oxy, olayer, vec4f(depth, 0.0, 0.0, 0.0)); }
     if ((outputs & 8u) != 0u) { textureStore(out_seg, oxy, olayer, vec4u(label, 0u, 0u, 0u)); }
   }
+}
+
+// ---- blur (compute) -----------------------------------------------------------
+
+@group(0) @binding(24) var out_blur: texture_storage_2d_array<rgba16float, write>;
+
+// Each env's proxy tile (background already resolved, fs_resolve),
+// Gaussian-blurred within the tile (sigma = 1/24 of the proxy width): the
+// light a hazy wall scatters.
+@compute @workgroup_size(8, 8, 1)
+fn cs_blur(@builtin(global_invocation_id) g: vec3u) {
+  let PW = u32(view.proxy.x);
+  let PH = u32(view.proxy.y);
+  let e = g.z;
+  if (g.x >= PW || g.y >= PH || e >= view.chunk.y) { return; }
+  let T = view.tiles.x;
+  let t = e % T;
+  let layer = e / T;
+  let sigma = max(view.proxy.x / 24.0, 1.0);
+  let R = i32(ceil(2.0 * sigma));
+  var acc = vec3f(0.0);
+  var wsum = 0.0;
+  for (var j = -R; j <= R; j++) {
+    for (var k = -R; k <= R; k++) {
+      let x = u32(clamp(i32(g.x) + k, 0, i32(PW) - 1));
+      let y = u32(clamp(i32(g.y) + j, 0, i32(PH) - 1)) + t * PH;
+      let w = exp(-f32(j * j + k * k) / (2.0 * sigma * sigma));
+      acc += w * textureLoad(proxy_rad, vec2u(x, y), layer, 0).rgb;
+      wsum += w;
+    }
+  }
+  textureStore(out_blur, vec2u(g.x, g.y + t * PH), layer, vec4f(acc / wsum, 1.0));
+}
+
+// ---- background resolve (scenes with transmissive triangles) ------------------
+
+// A fullscreen triangle over proxy layer `instance_index`: adds the
+// background where nothing covers it (blend factor OneMinusDstAlpha) and
+// sets the coverage to 1, so the transmissive multiply pass tints the
+// background too (cs_remap then adds none).
+struct VFull { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) layer: u32 };
+
+@vertex fn vs_full(@builtin(vertex_index) k: u32, @builtin(instance_index) l: u32) -> VFull {
+  let xy = vec2f(f32((k << 1u) & 2u), f32(k & 2u));
+  return VFull(vec4f(xy * 2.0 - 1.0, 0.0, 1.0), l);
+}
+
+@fragment fn fs_resolve(i: VFull) -> FRgb {
+  let PH = view.proxy.y;
+  let t = u32(floor(i.pos.y / PH));
+  let e = i.layer * view.tiles.x + t;
+  if (e >= view.chunk.y) { discard; }
+  let p = vec2f(i.pos.x, i.pos.y - f32(t) * PH) - 0.5;
+  let cq = textureLoad(poses, vec2u(2u * view.chunk.z + 1u, e), 0);
+  let d = qrot(cq, normalize(vec3f((p - view.pc.xy) / view.proxy.z, 1.0)));
+  let ln = lens[view.chunk.x + e];
+  var bg: vec3f;
+  if (ln.b.x >= 0.0) {
+    bg = panorama(d, ln.b, 1.0 / view.proxy.z);
+  } else {
+    bg = background(d);
+  }
+  return FRgb(vec4f(bg, 1.0));
 }

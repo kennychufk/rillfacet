@@ -70,6 +70,11 @@ class CameraRaster {
   // body's triangles (bodies in pose-texture order).
   bool set_geometry(const float* verts, uint32_t nv, const uint32_t* idx, uint32_t ni,
                     const uint32_t* ranges, uint32_t bodies);
+  // [bodies, 2]: first index, index count of each body's TRANSMISSIVE
+  // triangles (thin-walled: drawn after the opaque ones, see launch); the
+  // ranges of set_geometry are then its opaque ones. All zero (the
+  // default after set_geometry) = no transmission.
+  bool set_transmissive(const uint32_t* ranges, uint32_t bodies);
   // Base color textures (sRGB RGBA8), all size x size, `layers` of them;
   // mips[k] holds level k of every layer (layer-major).
   bool set_textures(uint32_t size, uint32_t layers, const std::vector<const uint8_t*>& mips);
@@ -89,7 +94,8 @@ class CameraRaster {
   bool set_brdf_lut(uint32_t n, const uint16_t* data);
   // [envs, slots, kMaterialFloats]: linear base color, roughness, metallic,
   // texture layer (-1 = none), solid texture row (-1 = none), its bump
-  // (0 / 1), normal map layer (-1 = none), its scale, 2 spare.
+  // (0 / 1), normal map layer (-1 = none), its scale, transmission (0..1,
+  // read on transmissive triangles only), 1 spare.
   static constexpr uint32_t kMaterialFloats = 12;
   bool set_materials(const float* m, uint32_t envs, uint32_t slots);
   // [n, 32]: solid (3D) texture parameter rows (rillfacet.solid_texture's
@@ -140,7 +146,7 @@ class CameraRaster {
     Image pose;
     Image out[4];
     wgpu::Buffer uniform;
-    wgpu::BindGroup render_group, shadow_group, compute_group;
+    wgpu::BindGroup render_group, shadow_group, compute_group, blur_group;
   };
   struct View {
     RasterViewConfig c;
@@ -149,6 +155,7 @@ class CameraRaster {
     uint32_t To = 1, Lo = 1;   // output tiles per layer, layers
     uint32_t bodies = 0;       // pose texture: 2 * (bodies + 1) columns
     wgpu::Texture rad, depth, seg, zbuf, shadow;
+    wgpu::Texture rad_blur;    // the opaque radiance + background, blurred (transmission)
     std::vector<wgpu::TextureView> rad_v, depth_v, seg_v, zbuf_v, shadow_v;
     wgpu::Buffer remap;
     std::vector<Set> sets;
@@ -164,12 +171,17 @@ class CameraRaster {
   std::unique_ptr<CudaShare> share_;
   bool ok_ = false, seg16_ = false;
   wgpu::TextureFormat seg_format_ = wgpu::TextureFormat::R32Uint;
-  wgpu::BindGroupLayout render_layout_, shadow_layout_, compute_layout_;
+  wgpu::BindGroupLayout render_layout_, shadow_layout_, compute_layout_, blur_layout_;
   wgpu::RenderPipeline shadow_pipe_, main_pipe_[3];   // rgb, geometry, both
-  wgpu::ComputePipeline remap_pipe_;
+  // Transmissive triangles: multiply (the background through the wall) and
+  // add (reflection, diffuse, scattered light) passes on the radiance; the
+  // depth + label write. [0] radiance only, [1] radiance + geometry targets.
+  wgpu::RenderPipeline tmul_pipe_[2], tadd_pipe_[2], tgeo_pipe_[2], resolve_pipe_;
+  wgpu::ComputePipeline remap_pipe_, blur_pipe_;
   wgpu::Buffer frame_, vbuf_, ibuf_, mats_, lens_, solid_;
   uint64_t mats_size_ = 0, lens_size_ = 0, solid_size_ = 128;
-  std::vector<uint32_t> first_index_, index_count_;
+  std::vector<uint32_t> first_index_, index_count_, t_first_index_, t_index_count_;
+  bool transmissive_ = false;
   uint32_t bodies_ = 0;
   wgpu::Texture base_tex_, normal_tex_, env_tex_, bg_tex_, brdf_lut_;
   wgpu::Sampler cmp_, repeat_, clamp_;

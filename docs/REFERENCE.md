@@ -187,6 +187,25 @@ glTF's `normalTexture`, which `load_gltf` reads; the raster backend and
 Mitsuba render it, the Cycles backend not yet) and `triangle_material`; each instance (env) has its own copy of
 every material's parameters, so domain randomization is an array write
 (`set_materials(base_color=[E, M, 3], roughness=[E, M], metallic=...)`).
+`Material(transmission=t)` (t > 0) makes a slot a THIN-WALLED transmissive
+sheet (glTF's `KHR_materials_transmission` + `thinWalled`: IOR 1.5, no
+bending): of the light the wall does not reflect, `transmission` passes
+through tinted by the base color, the rest is the diffuse lobe; roughness
+frosts it. Per env in `RigidMesh.material_transmission` `[E, M]`
+(`set_materials(transmission=...)`; 0 draws that env's wall opaque).
+Mitsuba renders it with `principledthin`, Cycles with the Principled BSDF's
+Thin Wall, the raster backend in passes after the opaque triangles: the
+background resolved into the proxy, the opaque image blurred (sigma 1/24 of
+the proxy width), then per transmissive triangle a multiply (the sharp
+share, 1 - 4 roughness^2, times tint and 1 - Fresnel) and an add
+(reflection, diffuse, the blurred share, lights BEHIND the wall through the
+GGX lobe mirrored through the sheet) blend, order-independent (both walls
+of a tube need no sorting), z-tested against the opaque depth; depth and
+labels are the wall's. Limits: transmissive triangles cast no shadow in the
+raster (Mitsuba and Cycles cast a full one: their shadow rays do not pass a
+dielectric), the blur does not grow with the distance behind the wall, and
+only untextured slots transmit in Mitsuba. A scene without transmissive
+slots renders bit-identically to before (tests/test_render_transmission.py).
 A material with `solid_texture=True` takes its base color and roughness
 from a procedural SOLID (3D) texture instead (`rillfacet.solid_texture`):
 a pattern defined in 3D and evaluated at the body-local position of each

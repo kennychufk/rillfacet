@@ -460,6 +460,13 @@ class CyclesRenderer(Renderer):
             a.attribute_name = f"{prefix}{slot}"
             return a
         nt.links.new(attr("rf_m").outputs["Fac"], bsdf.inputs["Metallic"])
+        if mat is not None and getattr(mat, "transmissive", False):
+            # thin-walled transmission (Blender's Principled "Thin Wall"),
+            # amount per object
+            bsdf.inputs["Thin Wall"].default_value = True
+            bsdf.inputs["IOR"].default_value = 1.5
+            nt.links.new(attr("rf_t").outputs["Fac"],
+                         bsdf.inputs["Transmission Weight"])
         if mat is not None and mat.procedurally_textured and self._osl:
             st = self._texture_node(nt, slot, mat.bump, uv=mat.uv_texture)
             nt.links.new(st.outputs["Color"], bsdf.inputs["Base Color"])
@@ -729,6 +736,8 @@ class CyclesRenderer(Renderer):
                     ob[f"rf_c{s}"] = color[i, s].tolist()
                     ob[f"rf_r{s}"] = float(rough[i, s])
                     ob[f"rf_m{s}"] = float(metal[i, s])
+                    if getattr(m.materials[s], "transmissive", False):
+                        ob[f"rf_t{s}"] = float(m.material_transmission[i, s])
                     if s in solid:
                         for k in range(8):
                             ob[f"rf_s{s}_{k}"] = rows[i, s, k].tolist()

@@ -65,6 +65,11 @@ void bind_camera_raster(nb::module_& m) {
         return r.set_geometry(v.data(), uint32_t(v.shape(0)), i.data(), uint32_t(i.shape(0)), g.data(),
                               uint32_t(g.shape(0)));
       })
+      .def("set_transmissive", [](CameraRaster& r, nb::handle ranges) {
+        auto g = checked<uint32_t>(ranges, 2, "ranges");
+        if (g.shape(1) != 2) throw std::invalid_argument("CameraRaster.set_transmissive: shapes");
+        return r.set_transmissive(g.data(), uint32_t(g.shape(0)));
+      })
       .def("set_textures", [](CameraRaster& r, nb::list mips) {
         return with_mips(mips, [&](uint32_t size, uint32_t layers, const std::vector<const uint8_t*>& p) {
           return r.set_textures(size, layers, p);
