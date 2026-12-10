@@ -3,7 +3,7 @@
 # Vulkan backend with X11 surfaces on Linux, Metal on macOS, D3D12 on Windows; installs a CMake package (find_package(Dawn)).
 # Needs the X11 dev headers, including libx11-xcb-dev.
 set -euo pipefail
-DAWN_COMMIT=${DAWN_COMMIT:-42a517fc1fc721921659f02533d1aace7e969d4b}
+DAWN_COMMIT=${DAWN_COMMIT:-935d4b0d8799230665f048807c4df85252ab0449}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SRC=$ROOT/third_party/dawn-src
 BUILD=$ROOT/third_party/dawn-build
@@ -32,6 +32,15 @@ EXE=${EXE:-}
 # from a fresh checkout instead of trusting a partial tree. (`|| return 1`, not
 # set -e: errexit is off inside a function called from `if`.)
 configure_dawn() {
+  # Dawn's fetch script cannot move an existing dependency checkout to a new
+  # pin (its shallow clones have no `origin` remote, and the failed fetch is
+  # ignored), so a changed DAWN_COMMIT would build against stale dependencies.
+  # Start from a fresh checkout whenever the pin differs from the last one.
+  STAMP=$SRC/.git/rillfacet-dawn-commit
+  if [ -d "$SRC/.git" ] && [ "$(cat "$STAMP" 2>/dev/null)" != "$DAWN_COMMIT" ]; then
+    echo "build_dawn.sh: DAWN_COMMIT changed, re-cloning Dawn" >&2
+    rm -rf "$SRC" "$BUILD"
+  fi
   if [ ! -d "$SRC/.git" ]; then
     git clone https://dawn.googlesource.com/dawn "$SRC" || return 1
   fi
@@ -72,6 +81,7 @@ overloaded(Ts...) -> overloaded<Ts...>;\
     -DTINT_BUILD_TESTS=OFF -DTINT_BUILD_CMD_TOOLS=ON \
     -DTINT_BUILD_GLSL_WRITER=OFF $TINT_WRITERS \
     -DTINT_BUILD_GLSL_VALIDATOR=OFF -DTINT_BUILD_SPV_READER=OFF || return 1
+  echo "$DAWN_COMMIT" > "$STAMP"
 }
 for attempt in 1 2 3; do
   if configure_dawn; then break; fi
@@ -81,6 +91,6 @@ for attempt in 1 2 3; do
 done
 cmake --build "$BUILD" -j"$JOBS"
 cmake --install "$BUILD"
-# tint CLI is handy for offline WGSL validation (scripts/check_shaders.sh).
+# tint CLI is handy for offline WGSL validation (scripts/check_shaders.py).
 mkdir -p "$PREFIX/bin" && cp -f "$BUILD/tint$EXE" "$PREFIX/bin/"
 echo "Dawn installed to $PREFIX"
