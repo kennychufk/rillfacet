@@ -607,3 +607,34 @@ def test_solid_texture_bump_follows_the_height(renderer):
     assert float(ratio.std()) > 0.03                     # visibly bumped
     assert corr(cos_ratio(1.0)) > 0.85
     assert corr(cos_ratio(-1.0)) < 0.0
+
+
+def test_per_instance_intrinsics_match_mitsuba():
+    """Per-env K + distortion (``K [I, 3, 3]``, ``dist [I, n]``): each env
+    renders through its own proxy; depth and labels agree with Mitsuba's
+    exact rays, and each env differs from the others as its lens does."""
+    pytest.importorskip("mitsuba")
+    from rillfacet.render.mitsuba import MitsubaRenderer
+    W, H = 96, 54
+    K0 = PI_K * np.array([[W / 4608], [H / 2592], [1]])
+    K = np.stack([K0, K0 * np.array([[1.15], [1.15], [1]]),
+                  K0 + np.array([[0, 0, 4.0], [0, 0, -3.0], [0, 0, 0]])])
+    dist = np.stack([PI_DIST, 0.8 * PI_DIST, PI_DIST])
+    pose = look_at((1.2, -1.4, 1.6), (0, 0, 0.4), up=(0, 0, 1))
+    outs = []
+    for r in (CyclesRenderer(spp=1), MitsubaRenderer(spp=1)):
+        s, _ = _scene(r, instances=3, cube_x=(0.0, 0.0, 0.0))
+        s.camera_sensor("pi", W, H, K, dist=dist, instances=3,
+                        local_pose=pose, near=0.05, far=10.0)
+        with pytest.warns(UserWarning, match="fold"):
+            outs.append(r.render("pi", outputs=("depth", "segmentation")))
+        if hasattr(r, "close"):
+            r.close()
+    (dc, sc), (dm, sm) = [(o["depth"].cpu().numpy(),
+                           o["segmentation"].cpu().numpy()) for o in outs]
+    for i in range(3):
+        assert (sc[i] == sm[i]).mean() > 0.97
+        both = (sc[i] == sm[i]) & (sc[i] >= 0)
+        assert np.median(np.abs(dc[i] - dm[i])[both]) < 2e-3
+    # same scene, different lenses: the images differ
+    assert (sc[0] != sc[1]).mean() > 0.02 and (sc[0] != sc[2]).mean() > 0.01

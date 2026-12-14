@@ -159,9 +159,8 @@ def _quat_mat(q):
 class _Proxy:
     """A camera's pinhole proxy and its resampling grids."""
 
-    def __init__(self, cam, rays, oversample, supersample, torch, dev):
+    def __init__(self, cam, K, rays, oversample, supersample, torch, dev):
         self.torch = torch
-        K = cam.K
         c = rays.corners.reshape(-1, 2)
         tx = float(c[:, 0].abs().max())
         ty = float(c[:, 1].abs().max())
@@ -774,23 +773,31 @@ class CyclesRenderer(Renderer):
     # -- cameras --------------------------------------------------------------
 
     def _proxy(self, cam):
-        key = (cam.width, cam.height, cam.K.tobytes(),
-               None if cam.dist is None else cam.dist.tobytes(),
+        """The camera's pinhole proxies: one per instance with per-instance
+        intrinsics, else one shared (a list either way)."""
+        key = (cam.width, cam.height, np.asarray(cam.K).tobytes(),
+               None if cam.dist is None else np.asarray(cam.dist).tobytes(),
                self.oversample, self.supersample)
         hit = self._proxies.get(cam.name)
         if hit is None or hit[0] != key:
-            rays = PixelRays(cam.K, cam.width, cam.height, cam.dist,
-                             device=self.dev)
-            if rays.max_residual > 0.05:
+            n = cam.instances if cam.per_instance_intrinsics else 1
+            proxies, residual, outside = [], 0.0, 0.0
+            for K, dist in map(cam.intrinsics, range(n)):
+                K = np.asarray(K, np.float64)
+                rays = PixelRays(K, cam.width, cam.height, dist,
+                                 device=self.dev)
+                residual = max(residual, rays.max_residual)
+                outside = max(outside, rays.outside)
+                proxies.append(_Proxy(cam, K, rays, self.oversample,
+                                      self.supersample, self.torch, self.dev))
+            if residual > 0.05:
                 warnings.warn(f"camera {cam.name!r}: undistortion residual "
-                              f"{rays.max_residual:.3f} px")
-            if rays.outside > 0:
-                warnings.warn(f"camera {cam.name!r}: {100 * rays.outside:.2f}"
+                              f"{residual:.3f} px")
+            if outside > 0:
+                warnings.warn(f"camera {cam.name!r}: {100 * outside:.2f}"
                               "% of the image lies beyond the distortion "
                               "model's fold (drawn with its edge rays)")
-            proxy = _Proxy(cam, rays, self.oversample, self.supersample,
-                           self.torch, self.dev)
-            hit = self._proxies[cam.name] = (key, proxy)
+            hit = self._proxies[cam.name] = (key, proxies)
         return hit[1]
 
     def _place_camera(self, cam, proxy, R, t, i):
@@ -822,15 +829,19 @@ class CyclesRenderer(Renderer):
         if r.film_transparent != on:
             r.film_transparent = on
 
-    def _composite_background(self, lin, alpha, proxy, R, I):
+    def _composite_background(self, lin, alpha, dirs, footprint, R, envs):
         """``lin`` ``[I, H, W, 3]`` plus ``(1 - alpha)`` times each env's
-        panorama along the output pixels' center rays."""
+        panorama along the output pixels' center rays (``dirs`` ``[I, P, 3]``
+        in the camera frame, ``footprint`` ``[I, P]``); ``R`` ``[I, 3, 3]``
+        and ``envs`` ``[I]`` the envs' camera rotations and indices."""
         torch = self.torch
-        P = proxy.dirs.shape[0]
+        I = len(envs)
+        P = dirs.shape[1]
         Rt = torch.as_tensor(R, device=self.dev, dtype=torch.float32)
-        d = torch.einsum("iab,pb->ipa", Rt, proxy.dirs).reshape(-1, 3)
-        env = torch.arange(I, device=self.dev)[:, None].expand(I, P).reshape(-1)
-        fp = proxy.footprint[None].expand(I, P).reshape(-1)
+        d = torch.einsum("iab,ipb->ipa", Rt, dirs).reshape(-1, 3)
+        env = torch.as_tensor(np.asarray(envs), device=self.dev,
+                              dtype=torch.long)[:, None].expand(I, P).reshape(-1)
+        fp = footprint.reshape(-1)
         bg, has = self.background_radiance(None, env, d, fp, self.dev)
         if not bool(has.any()):
             return lin
@@ -896,15 +907,12 @@ class CyclesRenderer(Renderer):
                 raise ValueError(f"camera {camera!r} has {cam.instances} "
                                  f"instances, rigid mesh {m.name!r} "
                                  f"{m.instances}")
-        if getattr(cam, "per_instance_intrinsics", False):
-            raise NotImplementedError(
-                f"camera {camera!r}: CyclesRenderer does not support "
-                "per-instance intrinsics (use the raster or Mitsuba renderer)")
         t0 = time.perf_counter()
         self._sync()
         t_sync = time.perf_counter() - t0
         I, W, H = cam.instances, cam.width, cam.height
-        proxy = self._proxy(cam)
+        proxies = self._proxy(cam)
+        per = len(proxies) > 1
         pose = cam.world_poses()
         pose = (pose.detach().double().cpu().numpy() if hasattr(pose, "detach")
                 else np.asarray(pose, np.float64)).reshape(I, 7)
@@ -912,10 +920,17 @@ class CyclesRenderer(Renderer):
         t = pose[:, :3] + self.env_offsets(I)
         want_rgb = "rgb" in outputs or "linear" in outputs
         want_geom = "depth" in outputs or "segmentation" in outputs
-        shade = np.empty((I, proxy.height, proxy.width, 4), np.float32) \
-            if want_rgb else None
-        geom = np.empty((I, proxy.height, proxy.width, 4), np.float32) \
-            if want_geom else None
+        # per instance when the proxies differ (their sizes may), else one
+        # [I, h, w, 4] block
+        if per:
+            shade = [None] * I if want_rgb else None
+            geom = [None] * I if want_geom else None
+        else:
+            p0 = proxies[0]
+            shade = np.empty((I, p0.height, p0.width, 4), np.float32) \
+                if want_rgb else None
+            geom = np.empty((I, p0.height, p0.width, 4), np.float32) \
+                if want_geom else None
         spp = int(spp or self.spp)
         bg = self.background
         if bg is not None and bg.instances != I:
@@ -925,26 +940,47 @@ class CyclesRenderer(Renderer):
                 else np.asarray(bg.index) >= 0)
         t0 = time.perf_counter()
         for i in range(I):
-            self._place_camera(cam, proxy, R, t, i)
+            self._place_camera(cam, proxies[i if per else 0], R, t, i)
             if want_rgb:
                 self._set_transparent(bool(pano[i]))
-                shade[i] = self._render_pass(False, spp)
+                shade[i] = np.ascontiguousarray(self._render_pass(False, spp))
             if want_geom:
-                geom[i] = self._render_pass(True, spp)
+                geom[i] = np.ascontiguousarray(self._render_pass(True, spp))
         t_render = time.perf_counter() - t0
         t0 = time.perf_counter()
         out = {}
         if want_rgb:
             nc = 4 if pano.any() else 3
-            img = torch.as_tensor(shade[..., :nc], device=self.dev)
-            img = img.permute(0, 3, 1, 2)                      # [I, nc, h, w]
-            g = proxy.grid_rgb.expand(I, -1, -1, -1)
+
+            if per:
+                # one batch: every proxy image padded (edge-replicated) to
+                # the largest, its grid rescaled to the padded size
+                hm = max(p.height for p in proxies)
+                wm = max(p.width for p in proxies)
+                img = torch.stack([F.pad(
+                    torch.as_tensor(shade[i][..., :nc],
+                                    device=self.dev).permute(2, 0, 1)[None],
+                    (0, wm - p.width, 0, hm - p.height),
+                    mode="replicate")[0] for i, p in enumerate(proxies)])
+                sc = torch.tensor([[p.width / wm, p.height / hm]
+                                   for p in proxies], device=self.dev)
+                g = torch.cat([p.grid_rgb for p in proxies])     # [I, HW, S2, 2]
+                g = (g + 1) * sc[:, None, None] - 1
+                dirs = torch.stack([p.dirs for p in proxies])
+                fp = torch.stack([p.footprint for p in proxies])
+            else:
+                p0 = proxies[0]
+                img = torch.as_tensor(shade[..., :nc], device=self.dev)
+                img = img.permute(0, 3, 1, 2)                  # [I, nc, h, w]
+                g = p0.grid_rgb.expand(I, -1, -1, -1)
+                dirs = p0.dirs[None].expand(I, -1, -1)
+                fp = p0.footprint[None].expand(I, -1)
             lin = F.grid_sample(img, g, mode="bilinear", padding_mode="border",
                                 align_corners=False).mean(-1)  # [I, nc, HW]
             lin = lin.reshape(I, nc, H, W).permute(0, 2, 3, 1)
             if nc == 4:            # premultiplied: add the panoramas behind
                 lin = self._composite_background(lin[..., :3], lin[..., 3],
-                                                 proxy, R, I)
+                                                 dirs, fp, R, list(range(I)))
             lin = lin.clamp(min=0)
             lin = self.sensor_image(cam, lin)
             if "linear" in outputs:
@@ -952,12 +988,18 @@ class CyclesRenderer(Renderer):
             if "rgb" in outputs:
                 out["rgb"] = linear_to_srgb(lin)
         if want_geom:
-            depth, seg = self._resample_geometry(geom, proxy, I, H, W)
+            if per:
+                ds = [self._resample_geometry(geom[i][None], proxies[i], 1, H, W)
+                      for i in range(I)]
+                depth = torch.cat([d for d, _ in ds])
+                seg = torch.cat([s_ for _, s_ in ds])
+            else:
+                depth, seg = self._resample_geometry(geom, proxies[0], I, H, W)
             if "depth" in outputs:
                 out["depth"] = depth
             if "segmentation" in outputs:
                 out["segmentation"] = seg
         self.last_timing = dict(sync=t_sync, render=t_render,
                                 resample=time.perf_counter() - t0,
-                                proxy=(proxy.width, proxy.height))
+                                proxy=(proxies[0].width, proxies[0].height))
         return out
