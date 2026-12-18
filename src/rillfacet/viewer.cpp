@@ -225,10 +225,17 @@ bool Viewer::frame() {
   overlay_.clear();
   update_drag();
   handle_input();
+  // The dockspace goes first so panels the callback opens can dock (ImGui undocks a window
+  // submitted before its dockspace), and view_area() is current inside the callback.
+  view_area_ = glm::vec4(0.0f, 0.0f, io.DisplaySize.x, io.DisplaySize.y);
+  ui::ViewArea area{{0.0f, 0.0f}, {io.DisplaySize.x, io.DisplaySize.y}};
+  if (ui_visible_) {
+    area = ui::dockspace();
+    view_area_ = glm::vec4(area.min, area.max);
+  }
   if (callback_) callback_();
   want_cursor_lock_ = false;
-  view_area_ = glm::vec4(0.0f, 0.0f, io.DisplaySize.x, io.DisplaySize.y);
-  if (ui_visible_) draw_ui();
+  if (ui_visible_) draw_ui(area);
   apply_cursor_lock();
   build_overlays();
   in_frame_ = false;
@@ -949,11 +956,9 @@ void Viewer::apply_cursor_lock() {
   glfwSetInputMode(window_, GLFW_CURSOR, cursor_locked_ ? GLFW_CURSOR_DISABLED : GLFW_CURSOR_NORMAL);
 }
 
-void Viewer::draw_ui() {
+void Viewer::draw_ui(const ui::ViewArea& area) {
   const ImGuiIO& io = ImGui::GetIO();
   glm::vec2 vp(io.DisplaySize.x, io.DisplaySize.y);
-  const ui::ViewArea area = ui::dockspace();
-  view_area_ = glm::vec4(area.min, area.max);
   MeasureTool before = measure_tool_;
   ui::display_panel(scene_, settings_, selection_);
   capture_panel();

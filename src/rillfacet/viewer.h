@@ -35,6 +35,10 @@ struct ImFont;
 
 namespace rillfacet {
 
+namespace ui {
+struct ViewArea;
+}
+
 struct ViewerOptions {
   std::string title = "rillfacet";
   int width = 1600;
@@ -120,7 +124,7 @@ class Viewer {
   void build_overlays();
   void update_drag();
   void set_drag_phase(Drag::Phase phase);
-  void draw_ui();
+  void draw_ui(const ui::ViewArea& area);
   void capture_panel();
   void capture_frame();
   void apply_theme();
