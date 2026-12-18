@@ -150,6 +150,10 @@ class Viewer {
 
   // Mouse gesture state.
   bool lmb_down_ = false, box_active_ = false, nav_drag_ = false;
+  // A gizmo / zoom / pan drag hides the cursor and lets it travel past the
+  // window edges (GLFW_CURSOR_DISABLED), as Blender does.
+  bool want_cursor_lock_ = false, cursor_locked_ = false;
+  void apply_cursor_lock();
   glm::vec2 press_pos_{0}, last_mouse_{0};
   double last_time_ = 0, frame_start_ = 0;
   float dt_ = 1.0f / 60.0f;

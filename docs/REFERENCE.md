@@ -578,7 +578,7 @@ On macOS Ctrl and Cmd are swapped, as in ImGui's Mac behavior: Cmd acts as Ctrl,
 
 | Action | Input |
 |---|---|
-| Orbit / pan / zoom | MMB drag / Shift+MMB / wheel or Ctrl+MMB (Alt+LMB orbits too) |
+| Orbit / pan / zoom | MMB drag / Shift+MMB / wheel or Ctrl+MMB (Alt+LMB orbits too); or drag the gizmo / its pan button / its zoom button (up zooms in), which hides the pointer and is not stopped by the window edge |
 | Views | Numpad 1 / 3 / 7 front / right / top (Ctrl = opposite), 5 persp/ortho, 2/4/6/8 orbit; click the axis gizmo |
 | Frame | Numpad . or F (selection), Home (all) |
 | Select | LMB click, Shift+click add/remove, LMB drag box (Shift extends); Alt+Z x-ray select |

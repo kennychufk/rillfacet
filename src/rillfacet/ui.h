@@ -31,8 +31,11 @@ void inspector_panel(Scene& scene, Selection& selection, std::vector<Measurement
                      MeasureTool& tool, bool& xray, ImFont* mono);
 
 // Blender-like axis gizmo in the top-right corner (click an axis to align the
-// view), with projection and shading toggles under it.
-void nav_gizmo(Camera& camera, RenderSettings& settings, const glm::vec2& viewport);
+// view, drag to orbit), with zoom and pan drag buttons and projection and
+// shading toggles under it.
+// Returns true while one of its drags is under way: the caller then hides the
+// cursor and frees it from the window edges.
+bool nav_gizmo(Camera& camera, RenderSettings& settings, const glm::vec2& viewport);
 
 // View name, grid spacing, frame rate (top-left) and a length scale bar (bottom-left).
 void hud(const Camera& camera, const RenderSettings& settings, const glm::vec2& viewport, float dt,

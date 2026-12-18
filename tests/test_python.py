@@ -225,6 +225,38 @@ def test_input_injection_and_pick_kind(v):
     v.set_callback(None)
 
 
+def test_gizmo_zoom_and_pan_buttons(v):
+    # The round buttons under the nav gizmo (ui.cpp nav_gizmo), as Blender's:
+    # hold and drag. Up on zoom zooms in; pan moves the target, not the zoom.
+    v.frame()
+    io = viz.imgui.GetIO()
+    w = io.DisplaySize[0]
+    s = v.ui_scale
+    cx = w - 8 * s - 132 * s + 66 * s     # gizmo centre (window right-aligned, 8 px margin)
+    by = (8 + 56 + 56 + 2 + 12) * s       # button row centre
+
+    def drag(x, y, dx, dy):
+        io.AddMousePosEvent(x, y)
+        v.frame()
+        io.AddMouseButtonEvent(0, True)
+        v.frame()
+        for k in range(1, 5):
+            io.AddMousePosEvent(x + dx * k / 4, y + dy * k / 4)
+            v.frame()
+        io.AddMouseButtonEvent(0, False)
+        v.frame()
+
+    cam = v.camera
+    d0, t0 = cam.distance, np.array(cam.target)
+    drag(cx - 15 * s, by, 0, -40)
+    assert cam.distance < d0
+    assert np.allclose(cam.target, t0)
+    d1 = cam.distance
+    drag(cx + 15 * s, by, 30, 20)
+    assert cam.distance == pytest.approx(d1)
+    assert not np.allclose(cam.target, t0)
+
+
 def test_implot_panel(v):
     def cb():
         if viz.implot.BeginPlot("##h", (-1, 120)):

@@ -226,7 +226,9 @@ bool Viewer::frame() {
   update_drag();
   handle_input();
   if (callback_) callback_();
+  want_cursor_lock_ = false;
   if (ui_visible_) draw_ui();
+  apply_cursor_lock();
   build_overlays();
   in_frame_ = false;
   camera_.update(dt_);
@@ -937,6 +939,15 @@ void Viewer::capture_panel() {
   }
 }
 
+// Disabled, GLFW hides the cursor, keeps it in the window and reports an
+// unbounded virtual position (ImGui's MouseDelta keeps flowing); enabling it
+// again puts the cursor back where the drag started.
+void Viewer::apply_cursor_lock() {
+  if (!window_ || want_cursor_lock_ == cursor_locked_) return;
+  cursor_locked_ = want_cursor_lock_;
+  glfwSetInputMode(window_, GLFW_CURSOR, cursor_locked_ ? GLFW_CURSOR_DISABLED : GLFW_CURSOR_NORMAL);
+}
+
 void Viewer::draw_ui() {
   const ImGuiIO& io = ImGui::GetIO();
   glm::vec2 vp(io.DisplaySize.x, io.DisplaySize.y);
@@ -945,7 +956,7 @@ void Viewer::draw_ui() {
   capture_panel();
   ui::inspector_panel(scene_, selection_, measurements_, measure_tool_, xray_select_, mono_font_);
   if (measure_tool_ != before) pending_measure_ = {};
-  ui::nav_gizmo(camera_, settings_, vp);
+  want_cursor_lock_ = ui::nav_gizmo(camera_, settings_, vp);
   if (now_seconds() > status_until_) status_.clear();
   ui::hud(camera_, settings_, vp, dt_, status_, measure_tool_);
   ui::colorbar(scene_, vp);

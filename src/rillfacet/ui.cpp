@@ -701,9 +701,10 @@ void inspector_panel(Scene& scene, Selection& sel, std::vector<Measurement>& mea
 
 // ---- Navigation gizmo -----------------------------------------------------------
 
-void nav_gizmo(Camera& cam, RenderSettings& settings, const glm::vec2& viewport) {
+bool nav_gizmo(Camera& cam, RenderSettings& settings, const glm::vec2& viewport) {
   const float R = px(46), pad = px(10);
-  ImVec2 size(2 * (R + pad) + px(20), 2 * (R + pad) + px(26));
+  const float nb = px(12);  // radius of the round zoom / pan buttons
+  ImVec2 size(2 * (R + pad) + px(20), 2 * (R + pad) + 2 * nb + px(30));
   ImGui::SetNextWindowPos(ImVec2(viewport.x - size.x - px(8), px(8)));
   ImGui::SetNextWindowSize(size);
   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
@@ -766,6 +767,7 @@ void nav_gizmo(Camera& cam, RenderSettings& settings, const glm::vec2& viewport)
   // Drag the gizmo to orbit; click a ball to align the view with that axis.
   static bool dragged = false;
   if (ImGui::IsItemActivated()) dragged = false;
+  bool lock = false;
   if (active && ImGui::IsMouseDragging(ImGuiMouseButton_Left, px(2))) {
     ImVec2 d = ImGui::GetIO().MouseDelta;
     cam.orbit(d.x, d.y);
@@ -773,7 +775,45 @@ void nav_gizmo(Camera& cam, RenderSettings& settings, const glm::vec2& viewport)
   } else if (hot >= 0 && ImGui::IsItemDeactivated() && !dragged) {
     cam.set_view(balls[hot].preset);
   }
-  ImGui::SetCursorScreenPos(ImVec2(c.x - px(44), c.y + R + pad + px(2)));
+  lock = active && dragged;  // a click on a ball keeps the cursor
+  // Blender's zoom (magnifier) and pan buttons: hold one and drag.
+  // Dragging up zooms in, as Ctrl+MMB; panning follows the mouse, as Shift+MMB.
+  const float by = c.y + R + pad + px(2) + nb;
+  for (int k = 0; k < 2; ++k) {
+    ImVec2 bc(c.x + (k ? 1.0f : -1.0f) * (nb + px(3)), by);
+    ImGui::SetCursorScreenPos(ImVec2(bc.x - nb, bc.y - nb));
+    ImGui::InvisibleButton(k ? "pan" : "zoom", ImVec2(2 * nb, 2 * nb));
+    bool on = ImGui::IsItemActive(), over = ImGui::IsItemHovered();
+    if (on || over) ImGui::SetMouseCursor(k ? ImGuiMouseCursor_ResizeAll : ImGuiMouseCursor_ResizeNS);
+    if (over && !on) ImGui::SetTooltip(k ? "Pan: drag (Shift+MMB)" : "Zoom: drag up / down (wheel, Ctrl+MMB)");
+    if (on) {
+      lock = true;
+      ImVec2 d = ImGui::GetIO().MouseDelta;
+      if (k && (d.x != 0 || d.y != 0)) cam.pan(d.x, d.y, viewport.y);
+      if (!k && d.y != 0) cam.dolly(-d.y * 0.05f);
+    }
+    dl->AddCircleFilled(bc, nb, on ? IM_COL32(255, 255, 255, 70) : over ? IM_COL32(255, 255, 255, 40)
+                                                                       : IM_COL32(42, 44, 49, 200), 32);
+    const ImU32 ink = IM_COL32(225, 225, 225, 240);
+    const float t = px(1.6f);
+    if (!k) {  // magnifier
+      ImVec2 g(bc.x - px(1.5f), bc.y - px(1.5f));
+      dl->AddCircle(g, px(4.5f), ink, 20, t);
+      dl->AddLine(ImVec2(g.x + px(3.3f), g.y + px(3.3f)), ImVec2(bc.x + px(6), bc.y + px(6)), ink, px(2.2f));
+    } else {  // four-way arrows
+      const float a = px(6.5f), h = px(2.5f);
+      dl->AddLine(ImVec2(bc.x - a, bc.y), ImVec2(bc.x + a, bc.y), ink, t);
+      dl->AddLine(ImVec2(bc.x, bc.y - a), ImVec2(bc.x, bc.y + a), ink, t);
+      for (int s = 0; s < 4; ++s) {
+        ImVec2 dir(s == 0 ? 1.f : s == 1 ? -1.f : 0.f, s == 2 ? 1.f : s == 3 ? -1.f : 0.f);
+        ImVec2 tip(bc.x + dir.x * a, bc.y + dir.y * a);
+        dl->AddTriangleFilled(ImVec2(tip.x + dir.x * px(1), tip.y + dir.y * px(1)),
+                              ImVec2(tip.x - dir.x * h - dir.y * h, tip.y - dir.y * h - dir.x * h),
+                              ImVec2(tip.x - dir.x * h + dir.y * h, tip.y - dir.y * h + dir.x * h), ink);
+      }
+    }
+  }
+  ImGui::SetCursorScreenPos(ImVec2(c.x - px(44), by + nb + px(4)));
   if (ImGui::SmallButton(cam.ortho ? "Ortho" : "Persp")) cam.ortho = !cam.ortho;
   ImGui::SameLine(0, px(4));
   bool wire = settings.shading == Shading::Wireframe;
@@ -782,6 +822,7 @@ void nav_gizmo(Camera& cam, RenderSettings& settings, const glm::vec2& viewport)
   if (ImGui::IsItemHovered()) ImGui::SetTooltip("Shading: Solid / Wireframe (Shift+Z)");
   ImGui::End();
   ImGui::PopStyleVar();
+  return lock;
 }
 
 // ---- HUD --------------------------------------------------------------------------

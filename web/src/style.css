@@ -149,6 +149,15 @@ body.bare #cameras, body.bare #panel, body.bare #display, body.bare #bar, body.b
 .gizmo-btns button:focus-visible, .i-modes button:focus-visible, .i-row button:focus-visible,
 .i-list button:focus-visible, .d-buttons button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .gizmo-btns button { background: rgba(42, 44, 49, 0.85); }
+.gizmo-nav { display: flex; gap: 6px; margin-bottom: 2px; }
+.gizmo-nav button { width: 24px; height: 24px; padding: 0; border: 0; border-radius: 50%; display: grid;
+  place-items: center; color: rgba(225, 225, 225, 0.94); background: rgba(42, 44, 49, 0.8); touch-action: none; }
+.gizmo-nav button:nth-child(1) { cursor: ns-resize; }
+.gizmo-nav button:nth-child(2) { cursor: move; }
+.gizmo-nav button:hover { background: rgba(255, 255, 255, 0.16); }
+.gizmo-nav button.held { background: rgba(255, 255, 255, 0.28); }
+.gizmo-nav button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.gizmo-nav svg { width: 16px; height: 16px; }
 @media (max-width: 760px) { #gizmo { right: 12px; top: auto; bottom: calc(var(--bar-h, 0px) + 12px); } }
 #selbox { position: fixed; pointer-events: none; border: 1px solid rgba(255, 255, 255, 0.78);
   background: rgba(255, 255, 255, 0.07); }

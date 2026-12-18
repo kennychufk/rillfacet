@@ -1,6 +1,7 @@
 // Viewport overlays drawn with the page, not the renderer: the navigation
 // gizmo (ui.cpp nav_gizmo: click an axis ball to align the view, drag to
-// orbit, Persp/Ortho and Solid/Wire toggles under it) and the HUD (ui.cpp
+// orbit; zoom and pan drag buttons, all hiding the pointer while dragged, Persp/Ortho and Solid/Wire toggles under
+// it) and the HUD (ui.cpp
 // hud: view name, grid spacing, frame rate, measure hint, scale bar).
 import { type Interaction } from "./interaction";
 import { type Camera, type Vec3, type ViewPreset } from "./math";
@@ -9,6 +10,53 @@ import { MeasureTool } from "./selection";
 import { formatLength, niceStep } from "./text";
 
 const R = 46, PAD = 10; // gizmo radius and padding (CSS px), as native
+// Blender's navigation buttons: hold one and drag. Up zooms in (as Ctrl+MMB);
+// pan follows the pointer (as Shift+MMB).
+const ICON_ZOOM = `<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="5.5" fill="none"
+  stroke="currentColor" stroke-width="2"/><path d="M14.5 14.5L19 19" stroke="currentColor" stroke-width="2.6"
+  stroke-linecap="round"/></svg>`;
+const ICON_PAN = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4.5v15M4.5 12h15" stroke="currentColor"
+  stroke-width="1.8"/><path d="M12 3l3 3.5H9zM12 21l3-3.5H9zM3 12l3.5-3v6zM21 12l-3.5-3v6z" fill="currentColor"/></svg>`;
+
+// A drag on the gizmo or its buttons hides the mouse pointer and frees it
+// from the window edges (Pointer Lock), as Blender does; releasing shows it
+// again where the drag began. Deltas in CSS px: client positions until the
+// lock lands (it is asynchronous), movement while locked. Touch and pens
+// have no lock and keep the client deltas.
+class DragTracker {
+  private x = 0;
+  private y = 0;
+  constructor(private el: Element, e: PointerEvent) {
+    this.x = e.clientX;
+    this.y = e.clientY;
+    el.setPointerCapture(e.pointerId);
+  }
+
+  get locked() {
+    return document.pointerLockElement === this.el;
+  }
+
+  lock(e: PointerEvent) {
+    if (e.pointerType !== "mouse" || this.locked || !this.el.requestPointerLock) return;
+    try {
+      // A promise in current browsers; an unlockable page (an iframe without
+      // allow-pointer-lock, a recent Esc) refuses it: the drag goes on, bounded.
+      Promise.resolve(this.el.requestPointerLock() as unknown).catch(() => {});
+    } catch { /* older browsers throw nothing; never mind */ }
+  }
+
+  delta(e: PointerEvent): [number, number] {
+    const d: [number, number] = this.locked ? [e.movementX, e.movementY] : [e.clientX - this.x, e.clientY - this.y];
+    this.x = e.clientX; // frozen while locked: an Esc unlock resumes from here
+    this.y = e.clientY;
+    return d;
+  }
+
+  end() {
+    if (this.locked) document.exitPointerLock();
+  }
+}
+
 const BALLS: { axis: Vec3; color: string; label: string | null; preset: ViewPreset }[] = [
   { axis: [1, 0, 0], color: "237,74,92", label: "X", preset: "right" },
   { axis: [0, 1, 0], color: "138,210,52", label: "Y", preset: "back" },
@@ -38,7 +86,7 @@ export class Hud {
   private projBtn: HTMLButtonElement;
   private shadeBtn: HTMLButtonElement;
   private hot = -1;
-  private drag: { x: number; y: number; moved: boolean } | null = null;
+  private drag: { t: DragTracker; moved: boolean; dx: number; dy: number } | null = null;
   private text: HTMLElement;
   private bar: HTMLElement;
   private renders: number[] = []; // times (ms) of the frames rendered in the last second
@@ -67,8 +115,49 @@ export class Hud {
     const btns = document.createElement("div");
     btns.className = "gizmo-btns";
     btns.append(this.projBtn, this.shadeBtn);
-    root.append(this.gizmo, btns);
+    const nav = document.createElement("div");
+    nav.className = "gizmo-nav";
+    nav.append(
+      this.dragButton(ICON_ZOOM, "Zoom: drag up / down (wheel, Ctrl+MMB)", (_dx, dy) => renderer.camera.dolly(-dy * 0.05)),
+      this.dragButton(ICON_PAN, "Pan: drag (Shift+MMB)", (dx, dy) => {
+        const dpr = window.devicePixelRatio || 1;
+        renderer.camera.pan(dx, dy, renderer.viewport[1] / dpr);
+      }));
+    root.append(this.gizmo, nav, btns);
     this.attach();
+  }
+
+  // A round button that navigates while held and dragged (CSS px deltas).
+  private dragButton(icon: string, title: string, move: (dx: number, dy: number) => void) {
+    const b = Object.assign(document.createElement("button"), { title, innerHTML: icon });
+    b.setAttribute("aria-label", title);
+    let drag: DragTracker | null = null;
+    b.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      drag = new DragTracker(b, e);
+      drag.lock(e);
+      b.classList.add("held");
+    });
+    b.addEventListener("pointermove", (e) => {
+      if (!drag) return;
+      const [dx, dy] = drag.delta(e);
+      if (!dx && !dy) return;
+      move(dx, dy);
+      this.changed();
+    });
+    const end = () => {
+      drag?.end();
+      drag = null;
+      b.classList.remove("held");
+    };
+    b.addEventListener("pointerup", end);
+    b.addEventListener("pointercancel", end);
+    // Pointer Lock releases the capture: that is not the end of the drag.
+    b.addEventListener("lostpointercapture", () => {
+      if (drag && !drag.locked) end();
+    });
+    return b;
   }
 
   private changed() {
@@ -101,13 +190,16 @@ export class Hud {
   private attach() {
     const g = this.gizmo;
     g.addEventListener("pointermove", (e) => {
-      if (this.drag && e.buttons & 1) {
-        const dx = e.clientX - this.drag.x, dy = e.clientY - this.drag.y;
-        if (this.drag.moved || Math.hypot(dx, dy) > 2) {
-          this.drag.moved = true;
-          this.renderer.camera.orbit(dx, dy);
-          this.drag.x = e.clientX;
-          this.drag.y = e.clientY;
+      const d = this.drag;
+      if (d && e.buttons & 1) {
+        const [dx, dy] = d.t.delta(e);
+        d.dx += dx;
+        d.dy += dy;
+        if (d.moved || Math.hypot(d.dx, d.dy) > 2) {
+          if (!d.moved) d.t.lock(e); // a click on a ball keeps the pointer
+          d.moved = true;
+          this.renderer.camera.orbit(d.dx, d.dy);
+          d.dx = d.dy = 0;
           this.changed();
         }
         return;
@@ -126,12 +218,16 @@ export class Hud {
     });
     g.addEventListener("pointerdown", (e) => {
       if (e.button !== 0) return;
-      g.setPointerCapture(e.pointerId);
-      this.drag = { x: e.clientX, y: e.clientY, moved: false };
+      this.drag = { t: new DragTracker(g, e), moved: false, dx: 0, dy: 0 };
+    });
+    g.addEventListener("pointercancel", () => {
+      this.drag?.t.end();
+      this.drag = null;
     });
     g.addEventListener("pointerup", (e) => {
       const d = this.drag;
       this.drag = null;
+      d?.t.end();
       if (!d || d.moved || e.button !== 0) return;
       const hot = this.hit(e);
       if (hot >= 0) {
