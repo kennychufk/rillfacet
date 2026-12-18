@@ -1,6 +1,7 @@
 #include "rillfacet/ui.h"
 
 #include <imgui.h>
+#include <imgui_internal.h>  // DockBuilder
 
 #include <algorithm>
 #include <cctype>
@@ -22,7 +23,6 @@ float scale() { return g_scale; }
 
 // A size given at 100% scale, in window units.
 static float px(float v) { return v * g_scale; }
-static ImVec2 px(float x, float y) { return ImVec2(x * g_scale, y * g_scale); }
 
 void apply_theme(Theme theme) {
   ImGuiStyle& st = ImGui::GetStyle();
@@ -303,11 +303,34 @@ static void appearance(QuantityStructure& q, RenderSettings& s, Selection& selec
   if (mesh && mesh->num_segments() > 1) body_list(*mesh, selection);
 }
 
-void display_panel(Scene& scene, RenderSettings& s, Selection& selection) {
+ViewArea dockspace() {
   const ImGuiViewport* vp = ImGui::GetMainViewport();
-  ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x - px(350), vp->WorkPos.y + px(150)),
-                          ImGuiCond_FirstUseEver);
-  ImGui::SetNextWindowSize(px(340, 470), ImGuiCond_FirstUseEver);
+  const ImGuiID id = ImGui::GetID("##dockspace");
+  if (!ImGui::DockBuilderGetNode(id)) {
+    // Default layout: a sidebar on the right, Display over Inspect. The central
+    // node absorbs window resizes, so the sidebar keeps its width.
+    ImGui::DockBuilderAddNode(id, ImGuiDockNodeFlags_DockSpace);
+    ImGui::DockBuilderSetNodeSize(id, vp->WorkSize);
+    const float ratio = std::clamp(px(350) / std::max(vp->WorkSize.x, 1.0f), 0.1f, 0.5f);
+    ImGuiID center = id;
+    ImGuiID right = ImGui::DockBuilderSplitNode(center, ImGuiDir_Right, ratio, nullptr, &center);
+    ImGuiID bottom = 0;
+    ImGuiID top = ImGui::DockBuilderSplitNode(right, ImGuiDir_Up, 0.6f, nullptr, &bottom);
+    ImGui::DockBuilderDockWindow("Display", top);
+    ImGui::DockBuilderDockWindow("Inspect", bottom);
+    ImGui::DockBuilderFinish(id);
+  }
+  ImGui::DockSpaceOverViewport(id, vp, ImGuiDockNodeFlags_PassthruCentralNode);
+
+  ViewArea area{{vp->WorkPos.x, vp->WorkPos.y}, {vp->WorkPos.x + vp->WorkSize.x, vp->WorkPos.y + vp->WorkSize.y}};
+  if (const ImGuiDockNode* c = ImGui::DockBuilderGetCentralNode(id)) {
+    area.min = {c->Pos.x, c->Pos.y};
+    area.max = {c->Pos.x + c->Size.x, c->Pos.y + c->Size.y};
+  }
+  return area;
+}
+
+void display_panel(Scene& scene, RenderSettings& s, Selection& selection) {
   if (!ImGui::Begin("Display")) {
     ImGui::End();
     return;
@@ -578,10 +601,6 @@ void element_rows(Table& table, const QuantityStructure& q, ElementKind k, uint3
 
 void inspector_panel(Scene& scene, Selection& sel, std::vector<Measurement>& measurements, MeasureTool& tool,
                      bool& xray, ImFont* mono) {
-  const ImGuiViewport* vp = ImGui::GetMainViewport();
-  ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x - px(350), vp->WorkPos.y + px(630)),
-                          ImGuiCond_FirstUseEver);
-  ImGui::SetNextWindowSize(px(340, 320), ImGuiCond_FirstUseEver);
   if (!ImGui::Begin("Inspect")) {
     ImGui::End();
     return;
@@ -701,11 +720,11 @@ void inspector_panel(Scene& scene, Selection& sel, std::vector<Measurement>& mea
 
 // ---- Navigation gizmo -----------------------------------------------------------
 
-bool nav_gizmo(Camera& cam, RenderSettings& settings, const glm::vec2& viewport) {
+bool nav_gizmo(Camera& cam, RenderSettings& settings, const glm::vec2& viewport, const ViewArea& area) {
   const float R = px(46), pad = px(10);
   const float nb = px(12);  // radius of the round zoom / pan buttons
   ImVec2 size(2 * (R + pad) + px(20), 2 * (R + pad) + 2 * nb + px(30));
-  ImGui::SetNextWindowPos(ImVec2(viewport.x - size.x - px(8), px(8)));
+  ImGui::SetNextWindowPos(ImVec2(area.max.x - size.x - px(8), area.min.y + px(8)));
   ImGui::SetNextWindowSize(size);
   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
   ImGui::Begin("##navgizmo", nullptr,
@@ -845,8 +864,8 @@ static std::string view_name(const Camera& cam) {
   return name + (cam.ortho ? " Orthographic" : " Perspective");
 }
 
-void hud(const Camera& cam, const RenderSettings& s, const glm::vec2& vp, float dt, const std::string& status,
-         MeasureTool tool) {
+void hud(const Camera& cam, const RenderSettings& s, const glm::vec2& vp, const ViewArea& area, float dt,
+         const std::string& status, MeasureTool tool) {
   ImDrawList* dl = ImGui::GetBackgroundDrawList();
   bool dark = s.theme == Theme::Dark;
   ImU32 text = dark ? IM_COL32(230, 230, 230, 235) : IM_COL32(30, 30, 34, 235);
@@ -863,24 +882,26 @@ void hud(const Camera& cam, const RenderSettings& s, const glm::vec2& vp, float 
   double spacing = std::pow(10.0, std::ceil(std::log10(double(world_px) * 7.0)));
   static float fps = 60.0f;
   fps = fps * 0.95f + 0.05f / std::max(dt, 1e-4f);
-  label(px(14, 10), view_name(cam) + (s.shading == Shading::Wireframe ? "  \xc2\xb7  Wireframe" : ""), text);
+  const ImVec2 o(area.min.x, area.min.y);
+  auto at = [&](float x, float y) { return ImVec2(o.x + px(x), o.y + px(y)); };
+  label(at(14, 10), view_name(cam) + (s.shading == Shading::Wireframe ? "  \xc2\xb7  Wireframe" : ""), text);
   char line[128];
   std::snprintf(line, sizeof line, "Grid %s   %.0f fps", format_length(spacing, spacing).c_str(), fps);
-  label(px(14, 30), line, dark ? IM_COL32(180, 180, 180, 220) : IM_COL32(80, 80, 86, 220));
+  label(at(14, 30), line, dark ? IM_COL32(180, 180, 180, 220) : IM_COL32(80, 80, 86, 220));
   if (tool != MeasureTool::Off) {
     const char* hint = tool == MeasureTool::Distance ? "Measure distance: click two points (snaps to vertices)"
                                                      : "Measure angle: click three points, the middle is the apex";
-    label(px(14, 50), hint, IM_COL32(255, 196, 64, 255));
+    label(at(14, 50), hint, IM_COL32(255, 196, 64, 255));
   }
   if (!status.empty()) {
     ImVec2 ts = ImGui::CalcTextSize(status.c_str());
-    label(ImVec2(vp.x * 0.5f - ts.x * 0.5f, vp.y - px(60)), status, text);
+    label(ImVec2(area.center().x - ts.x * 0.5f, area.max.y - px(60)), status, text);
   }
 
   // Scale bar at the target depth.
   double len = nice_step(double(world_px) * px(110));
   float bar = float(len / world_px);
-  ImVec2 a(px(20), vp.y - px(26)), b(px(20) + bar, vp.y - px(26));
+  ImVec2 a(o.x + px(20), area.max.y - px(26)), b(o.x + px(20) + bar, area.max.y - px(26));
   dl->AddLine(ImVec2(a.x + px(1), a.y + px(1)), ImVec2(b.x + px(1), b.y + px(1)), shadow, px(2));
   dl->AddLine(a, b, text, px(2));
   for (ImVec2 e : {a, b}) dl->AddLine(ImVec2(e.x, e.y - px(5)), ImVec2(e.x, e.y + px(5)), text, px(2));
@@ -889,14 +910,14 @@ void hud(const Camera& cam, const RenderSettings& s, const glm::vec2& vp, float 
   label(ImVec2(0.5f * (a.x + b.x) - ts.x * 0.5f, a.y - ts.y - px(6)), t, text);
 }
 
-void colorbar(const Scene& scene, const glm::vec2& vp) {
+void colorbar(const Scene& scene, const ViewArea& area) {
   for (const auto& sp : scene.structures()) {
     auto* m = dynamic_cast<const QuantityStructure*>(sp.get());
     const Quantity* q = m && m->visible ? m->coloring_quantity() : nullptr;
     if (!q || q->type == QuantityType::Color) continue;
     glm::vec2 r = m->color_range();
     const float w = px(240), h = px(12);
-    ImGui::SetNextWindowPos(ImVec2(vp.x * 0.5f, vp.y - px(12)), ImGuiCond_Always, ImVec2(0.5f, 1.0f));
+    ImGui::SetNextWindowPos(ImVec2(area.center().x, area.max.y - px(12)), ImGuiCond_Always, ImVec2(0.5f, 1.0f));
     ImGui::SetNextWindowBgAlpha(0.75f);
     ImGui::Begin("##colorbar", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings |
@@ -930,9 +951,10 @@ void colorbar(const Scene& scene, const glm::vec2& vp) {
   }
 }
 
-void shader_error_toast(const std::string& error, const glm::vec2& vp) {
+void shader_error_toast(const std::string& error, const ViewArea& area) {
   if (error.empty()) return;
-  ImGui::SetNextWindowPos(ImVec2(vp.x * 0.5f, px(12)), ImGuiCond_Always, ImVec2(0.5f, 0));
+  const glm::vec2 vp = area.max - area.min;
+  ImGui::SetNextWindowPos(ImVec2(area.center().x, area.min.y + px(12)), ImGuiCond_Always, ImVec2(0.5f, 0));
   ImGui::SetNextWindowSizeConstraints(ImVec2(px(300), 0), ImVec2(vp.x * 0.6f, vp.y * 0.5f));
   ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.35f, 0.08f, 0.08f, 0.95f));
   ImGui::Begin("##shadererror", nullptr,

@@ -230,10 +230,10 @@ def test_gizmo_zoom_and_pan_buttons(v):
     # hold and drag. Up on zoom zooms in; pan moves the target, not the zoom.
     v.frame()
     io = viz.imgui.GetIO()
-    w = io.DisplaySize[0]
+    x0, y0, x1, _ = v.view_area           # gizmo sits top-right of the area left by the docked panels
     s = v.ui_scale
-    cx = w - 8 * s - 132 * s + 66 * s     # gizmo centre (window right-aligned, 8 px margin)
-    by = (8 + 56 + 56 + 2 + 12) * s       # button row centre
+    cx = x1 - 8 * s - 132 * s + 66 * s    # gizmo centre (right-aligned, 8 px margin)
+    by = y0 + (8 + 56 + 56 + 2 + 12) * s  # button row centre
 
     def drag(x, y, dx, dy):
         io.AddMousePosEvent(x, y)

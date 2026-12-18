@@ -707,7 +707,9 @@ NB_MODULE(_rillfacet, m) {
       .def("end_drag", &Viewer::end_drag, "Release: Released, then Idle.")
       .def("cancel_drag", &Viewer::cancel_drag, "Idle at once, no Released (e.g. the scene was rebuilt).")
       .def_prop_ro("frame_seconds", &Viewer::frame_seconds)
-      .def_prop_ro("ui_scale", &Viewer::ui_scale, "Desktop UI scale (2 at 200%) for hard-coded imgui sizes.");
+      .def_prop_ro("ui_scale", &Viewer::ui_scale, "Desktop UI scale (2 at 200%) for hard-coded imgui sizes.")
+      .def_prop_ro("view_area", &Viewer::view_area,
+                   "(min x, min y, max x, max y) of the window area not covered by docked panels.");
 
   auto im = m.def_submodule("imgui", "Dear ImGui subset, named like polyscope.imgui");
   bind_imgui(im);

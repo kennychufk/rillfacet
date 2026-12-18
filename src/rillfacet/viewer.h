@@ -97,6 +97,9 @@ class Viewer {
   float frame_seconds() const { return dt_; }
   // Desktop UI scale (2 at 200%): multiply hard-coded ImGui sizes and positions by it.
   float ui_scale() const;
+  // The window area not covered by docked panels as (min x, min y, max x, max y),
+  // in window units; the whole window while the UI is hidden. Updated each frame.
+  glm::vec4 view_area() const { return view_area_; }
 
   // Ctrl+LMB drag (off by default). The begin/to/end calls script a drag
   // without the mouse, e.g. for tests or recorded interactions.
@@ -126,6 +129,7 @@ class Viewer {
   ViewerOptions options_;
   bool ok_ = false;
   bool ui_visible_ = true;
+  glm::vec4 view_area_{0.0f};
   GLFWwindow* window_ = nullptr;
   std::unique_ptr<Gpu> gpu_;
   std::unique_ptr<ShaderLibrary> shaders_;

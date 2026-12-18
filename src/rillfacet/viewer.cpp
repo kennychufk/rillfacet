@@ -227,6 +227,7 @@ bool Viewer::frame() {
   handle_input();
   if (callback_) callback_();
   want_cursor_lock_ = false;
+  view_area_ = glm::vec4(0.0f, 0.0f, io.DisplaySize.x, io.DisplaySize.y);
   if (ui_visible_) draw_ui();
   apply_cursor_lock();
   build_overlays();
@@ -951,16 +952,18 @@ void Viewer::apply_cursor_lock() {
 void Viewer::draw_ui() {
   const ImGuiIO& io = ImGui::GetIO();
   glm::vec2 vp(io.DisplaySize.x, io.DisplaySize.y);
+  const ui::ViewArea area = ui::dockspace();
+  view_area_ = glm::vec4(area.min, area.max);
   MeasureTool before = measure_tool_;
   ui::display_panel(scene_, settings_, selection_);
   capture_panel();
   ui::inspector_panel(scene_, selection_, measurements_, measure_tool_, xray_select_, mono_font_);
   if (measure_tool_ != before) pending_measure_ = {};
-  want_cursor_lock_ = ui::nav_gizmo(camera_, settings_, vp);
+  want_cursor_lock_ = ui::nav_gizmo(camera_, settings_, vp, area);
   if (now_seconds() > status_until_) status_.clear();
-  ui::hud(camera_, settings_, vp, dt_, status_, measure_tool_);
-  ui::colorbar(scene_, vp);
-  ui::shader_error_toast(renderer_->shader_error(), vp);
+  ui::hud(camera_, settings_, vp, area, dt_, status_, measure_tool_);
+  ui::colorbar(scene_, area);
+  ui::shader_error_toast(renderer_->shader_error(), area);
 }
 
 }  // namespace rillfacet

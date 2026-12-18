@@ -154,6 +154,12 @@ scale with it; sizes and positions you hard-code in your own ImGui calls should
 be multiplied by `v.ui_scale` (2 at 200%), e.g.
 `imgui.SetNextWindowPos((12 * v.ui_scale, 80 * v.ui_scale))`.
 
+Docking: Display and Inspect start docked in a sidebar on the right that keeps
+its width as the window resizes. Drag a panel's tab to float it, or to dock it
+(your own windows too) at another edge or as a tab. `v.view_area` gives
+`(min x, min y, max x, max y)` of the window area the panels leave free. The
+gizmo, HUD and colorbar stay inside it; place your own overlays there too.
+
 Backend-neutral scenes: `rillfacet.scene_api.Scene` describes what to show,
 split by how often it changes: rigid meshes (body-local vertices once, one
 pose per instance and body per frame), boxes, points, polylines, labels
