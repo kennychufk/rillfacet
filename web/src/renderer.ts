@@ -307,7 +307,8 @@ export class Renderer {
     Object.assign(this.pipes, {
       gridMain: full(grid, "fs_main", [this.layouts.scene], [{ format: HDR, blend: premult }],
         { depthStencil: this.depthGreater(false), multisample: { count: SAMPLES } }),
-      gridPre: full(grid, "fs_prepass", [this.layouts.scene], this.prepassTargets, { depthStencil: this.depthGreater() }),
+      gridPre: full(grid, "fs_prepass", [this.layouts.scene], this.prepassTargets,
+        { depthStencil: this.prepassDepth("unmarked") }),
       ssao: full(ssao, "fs_ssao", [this.layouts.ssao], [{ format: "r8unorm" }]),
       blur: full(ssao, "fs_blur", [this.layouts.blur], [{ format: "r8unorm" }]),
       composite: full(comp, "fs_composite", [this.layouts.composite], [{ format }]),
@@ -326,6 +327,19 @@ export class Renderer {
   };
   private prepassTargets: GPUColorTargetState[] = [{ format: HDR }, { format: "rgba32uint" }];
   private depthGreater = (write = true): GPUDepthStencilState => ({ format: DEPTH, depthWriteEnabled: write, depthCompare: "greater" });
+  // Prepass depth carries a stencil (reference 1): geometry marks its pixels,
+  // and the ground fills only unmarked ones. The ground is drawn see-through,
+  // so it must not hide anything behind it from outlines, SSAO or picking.
+  // 32-bit float depth like the other passes when the device has it.
+  private get preDepthFormat(): GPUTextureFormat {
+    return this.device.features.has("depth32float-stencil8") ? "depth32float-stencil8" : "depth24plus-stencil8";
+  }
+  private prepassDepth(stencil: "mark" | "unmarked"): GPUDepthStencilState {
+    const face: GPUStencilFaceState = stencil === "mark"
+      ? { compare: "always", failOp: "keep", depthFailOp: "replace", passOp: "replace" }
+      : { compare: "not-equal", failOp: "keep", depthFailOp: "keep", passOp: "keep" };
+    return { format: this.preDepthFormat, depthWriteEnabled: true, depthCompare: "greater", stencilFront: face, stencilBack: face };
+  }
   private pipelineLayout = (...ls: GPUBindGroupLayout[]) => this.device.createPipelineLayout({ bindGroupLayouts: ls });
 
   // The geometry pipelines of one style (the style file is compiled in).
@@ -357,7 +371,7 @@ export class Renderer {
       });
       this.pipes[`${name}Pre`] = dev.createRenderPipeline({
         layout, primitive: tri, vertex, fragment: { module: m, entryPoint: "fs_prepass", targets: this.prepassTargets },
-        depthStencil: this.depthGreater(),
+        depthStencil: this.prepassDepth("mark"),
       });
       this.pipes[`${name}Shadow`] = dev.createRenderPipeline({
         layout: this.pipelineLayout(this.layouts.frame, objLayout), primitive: tri,
@@ -380,7 +394,9 @@ export class Renderer {
     if (!navigator.gpu) throw new Error("WebGPU is not available in this browser");
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
     if (!adapter) throw new Error("no WebGPU adapter (is hardware acceleration on?)");
-    const device = await adapter.requestDevice();
+    // Optional: prepass depth + stencil at 32-bit float (else depth24plus-stencil8).
+    const requiredFeatures: GPUFeatureName[] = adapter.features.has("depth32float-stencil8") ? ["depth32float-stencil8"] : [];
+    const device = await adapter.requestDevice({ requiredFeatures });
     device.lost.then((i) => console.error("WebGPU device lost:", i.message));
     device.addEventListener("uncapturederror", (e) => console.error("WebGPU:", (e as GPUUncapturedErrorEvent).error.message));
     const context = canvas.getContext("webgpu");
@@ -718,12 +734,13 @@ export class Renderer {
     make("oitRevealMsaa", "r16float", RA, SAMPLES);
     make("accum", HDR, RA | TB);
     make("reveal", "r16float", RA | TB);
-    make("preDepth", DEPTH, RA | TB);
+    make("preDepth", this.preDepthFormat, RA | TB);
     make("preNormal", HDR, RA | TB);
     make("preIds", "rgba32uint", RA | TB | GPUTextureUsage.COPY_SRC);
     make("aoRaw", "r8unorm", RA | TB);
     make("ao", "r8unorm", RA | TB);
-    const v = (n: string) => this.t[n].createView();
+    // Shaders sample only the prepass depth; its stencil is pass-local.
+    const v = (n: string) => this.t[n].createView(n === "preDepth" ? { aspect: "depth-only" } : {});
     const fb = { buffer: this.frameBuf };
     this.groups.ssao = this.group("ssao", [[0, fb], [1, v("preDepth")], [2, v("preNormal")]]);
     this.groups.blur = this.group("blur", [[0, fb], [1, v("preDepth")], [3, v("aoRaw")]]);
@@ -1115,9 +1132,13 @@ export class Renderer {
     //    no part (in wireframe shading, every mesh does).
     pass = enc.beginRenderPass({
       colorAttachments: [color(view("preNormal"), [0, 0, 0, 0]), color(view("preIds"), [0, 0, 0, 0])],
-      depthStencilAttachment: { view: view("preDepth"), depthLoadOp: "clear", depthStoreOp: "store", depthClearValue: 0 },
+      depthStencilAttachment: {
+        view: view("preDepth"), depthLoadOp: "clear", depthStoreOp: "store", depthClearValue: 0,
+        stencilLoadOp: "clear", stencilStoreOp: "discard", stencilClearValue: 0,
+      },
     });
     pass.setBindGroup(0, this.groups.scene);
+    pass.setStencilReference(1);
     this.drawGeometry(pass, "Pre");
     if (ground) {
       pass.setPipeline(this.pipes.gridPre);

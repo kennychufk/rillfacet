@@ -165,6 +165,7 @@ class Renderer {
 
   bool build_pipelines(std::string* error);
   void create_targets();
+  wgpu::TextureFormat prepass_depth_format() const;
   void rebuild_scene_group();
   void update_environment(const RenderSettings& s);
   void sync(const Scene& scene, const RenderSettings& s, const Selection& sel);
@@ -197,7 +198,8 @@ class Renderer {
   wgpu::Texture msaa_color_, msaa_depth_, resolved_, oit_accum_msaa_, oit_reveal_msaa_, oit_accum_,
       oit_reveal_, pre_depth_, pre_normal_, pre_ids_, ao_raw_, ao_, final_, scene_image_, shadow_map_;
   wgpu::TextureView msaa_color_view_, msaa_depth_view_, resolved_view_, oit_accum_msaa_view_,
-      oit_reveal_msaa_view_, oit_accum_view_, oit_reveal_view_, pre_depth_view_, pre_normal_view_,
+      oit_reveal_msaa_view_, oit_accum_view_, oit_reveal_view_, pre_depth_view_, pre_depth_attachment_view_,
+      pre_normal_view_,
       pre_ids_view_, ao_raw_view_, ao_view_, final_view_, shadow_view_;
 
   // Static resources

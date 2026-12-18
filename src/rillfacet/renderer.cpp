@@ -217,6 +217,11 @@ namespace {
 
 enum class Blend { Opaque, Premultiplied, WeightedOit };
 
+// Prepass stencil (reference 1): geometry marks its pixels, and the ground
+// fills only unmarked ones. The ground is drawn see-through, so it must not
+// hide anything behind it from outlines, SSAO or picking.
+enum class Stencil { None, Mark, Unmarked };
+
 struct PipelineSpec {
   wgpu::ShaderModule module;
   const char* vs = "vs_main";
@@ -229,6 +234,7 @@ struct PipelineSpec {
   wgpu::CompareFunction depth_compare = wgpu::CompareFunction::Greater;  // reversed-Z
   uint32_t samples = 1;
   const wgpu::VertexBufferLayout* vertex_layout = nullptr;
+  Stencil stencil = Stencil::None;
 };
 
 wgpu::RenderPipeline make_pipeline(const Gpu& gpu, const PipelineSpec& p, const char* label) {
@@ -261,6 +267,14 @@ wgpu::RenderPipeline make_pipeline(const Gpu& gpu, const PipelineSpec& p, const 
   ds.format = p.depth;
   ds.depthWriteEnabled = p.depth_write;
   ds.depthCompare = p.depth_compare;
+  if (p.stencil != Stencil::None) {
+    wgpu::StencilFaceState f{};
+    f.compare = p.stencil == Stencil::Mark ? wgpu::CompareFunction::Always : wgpu::CompareFunction::NotEqual;
+    f.failOp = wgpu::StencilOperation::Keep;
+    f.depthFailOp = p.stencil == Stencil::Mark ? wgpu::StencilOperation::Replace : wgpu::StencilOperation::Keep;
+    f.passOp = f.depthFailOp;
+    ds.stencilFront = ds.stencilBack = f;
+  }
 
   wgpu::RenderPipelineDescriptor d{};
   d.label = label;
@@ -450,7 +464,7 @@ bool Renderer::build_pipelines(std::string* error) {
     return false;
   }
 
-  const TF hdr = TF::RGBA16Float, depth = TF::Depth32Float;
+  const TF hdr = TF::RGBA16Float, depth = TF::Depth32Float, pre_depth = prepass_depth_format();
   const std::vector<TF> prepass_targets = {TF::RGBA16Float, TF::RGBA32Uint};
   const std::vector<TF> oit_targets = {TF::RGBA16Float, TF::R16Float};
   using CF = wgpu::CompareFunction;
@@ -475,25 +489,26 @@ bool Renderer::build_pipelines(std::string* error) {
                               false, CF::Greater, 4}, "mesh transparent");
   auto mesh_wire = mk({mesh, "vs_main", "fs_wire", mesh_l, {hdr}, Blend::Premultiplied, depth, false, CF::Always, 4},
                       "mesh wire");
-  auto mesh_pre = mk({mesh, "vs_main", "fs_prepass", mesh_l, prepass_targets, Blend::Opaque, depth}, "mesh prepass");
+  auto mesh_pre = mk({mesh, "vs_main", "fs_prepass", mesh_l, prepass_targets, Blend::Opaque, pre_depth, true,
+                      CF::Greater, 1, nullptr, Stencil::Mark}, "mesh prepass");
   auto mesh_shadow = mk({mesh, "vs_shadow", "fs_shadow", {frame_layout_, mesh_layout_}, {}, Blend::Opaque, depth,
                          true, CF::Less}, "mesh shadow");
   auto points_main = mk({points, "vs_main", "fs_main", {scene_layout_, points_layout_}, {hdr}, Blend::Opaque, depth,
                          true, CF::Greater, 4}, "points main");
   auto points_pre = mk({points, "vs_main", "fs_prepass", {scene_layout_, points_layout_}, prepass_targets,
-                        Blend::Opaque, depth}, "points prepass");
+                        Blend::Opaque, pre_depth, true, CF::Greater, 1, nullptr, Stencil::Mark}, "points prepass");
   auto curves_main = mk({curves, "vs_main", "fs_main", {scene_layout_, curves_layout_}, {hdr}, Blend::Opaque, depth,
                          true, CF::Greater, 4}, "curves main");
   auto curves_pre = mk({curves, "vs_main", "fs_prepass", {scene_layout_, curves_layout_}, prepass_targets,
-                        Blend::Opaque, depth}, "curves prepass");
+                        Blend::Opaque, pre_depth, true, CF::Greater, 1, nullptr, Stencil::Mark}, "curves prepass");
   auto arrows_main = mk({arrows, "vs_main", "fs_main", {scene_layout_, item_layout_}, {hdr}, Blend::Opaque, depth,
                          true, CF::Greater, 4, &arrow_vbl}, "arrows main");
   auto arrows_pre = mk({arrows, "vs_main", "fs_prepass", {scene_layout_, item_layout_}, prepass_targets,
-                        Blend::Opaque, depth, true, CF::Greater, 1, &arrow_vbl}, "arrows prepass");
+                        Blend::Opaque, pre_depth, true, CF::Greater, 1, &arrow_vbl, Stencil::Mark}, "arrows prepass");
   auto grid_main = mk({grid, "vs_fullscreen", "fs_main", {scene_layout_}, {hdr}, Blend::Premultiplied, depth, false,
                        CF::Greater, 4}, "grid main");
-  auto grid_pre = mk({grid, "vs_fullscreen", "fs_prepass", {scene_layout_}, prepass_targets, Blend::Opaque, depth},
-                     "grid prepass");
+  auto grid_pre = mk({grid, "vs_fullscreen", "fs_prepass", {scene_layout_}, prepass_targets, Blend::Opaque,
+                      pre_depth, true, CF::Greater, 1, nullptr, Stencil::Unmarked}, "grid prepass");
   auto ssao_p = mk({ssao, "vs_fullscreen", "fs_ssao", {ssao_layout_}, {TF::R8Unorm}}, "ssao");
   auto blur_p = mk({ssao, "vs_fullscreen", "fs_blur", {blur_layout_}, {TF::R8Unorm}}, "ssao blur");
   auto comp_p = mk({mod["composite.wgsl"], "vs_fullscreen", "fs_composite", {composite_layout_}, {kFinalFormat}},
@@ -529,6 +544,13 @@ void Renderer::resize(uint32_t w, uint32_t h) {
   if (frame_ubo_) create_targets();  // before init() only the size is recorded
 }
 
+wgpu::TextureFormat Renderer::prepass_depth_format() const {
+  // 32-bit float depth like every other pass; depth24plus-stencil8 (core) if the
+  // device lacks the optional depth32float-stencil8.
+  return gpu_.device.HasFeature(wgpu::FeatureName::Depth32FloatStencil8) ? TF::Depth32FloatStencil8
+                                                                         : TF::Depth24PlusStencil8;
+}
+
 void Renderer::create_targets() {
   const uint32_t w = width_, h = height_;
   auto make = [&](wgpu::Texture& tex, wgpu::TextureView& view, TF fmt, wgpu::TextureUsage usage,
@@ -544,7 +566,11 @@ void Renderer::create_targets() {
   make(oit_reveal_msaa_, oit_reveal_msaa_view_, TF::R16Float, TU::RenderAttachment, "oit reveal msaa", 4);
   make(oit_accum_, oit_accum_view_, TF::RGBA16Float, sampled, "oit accum");
   make(oit_reveal_, oit_reveal_view_, TF::R16Float, sampled, "oit reveal");
-  make(pre_depth_, pre_depth_view_, TF::Depth32Float, sampled, "prepass depth");
+  pre_depth_ = gpu_.create_texture(w, h, prepass_depth_format(), sampled, "prepass depth");
+  pre_depth_attachment_view_ = pre_depth_.CreateView();
+  wgpu::TextureViewDescriptor depth_only{};
+  depth_only.aspect = wgpu::TextureAspect::DepthOnly;  // shaders sample depth; the stencil is pass-local
+  pre_depth_view_ = pre_depth_.CreateView(&depth_only);
   make(pre_normal_, pre_normal_view_, TF::RGBA16Float, sampled, "normals");
   make(pre_ids_, pre_ids_view_, TF::RGBA32Uint, sampled | TU::CopySrc, "ids");
   make(ao_raw_, ao_raw_view_, TF::R8Unorm, sampled, "ao raw");
@@ -1242,16 +1268,20 @@ void Renderer::render(const Scene& scene, const Camera& camera, const RenderSett
       a.clearValue = {0, 0, 0, 0};
     }
     wgpu::RenderPassDepthStencilAttachment d{};
-    d.view = pre_depth_view_;
+    d.view = pre_depth_attachment_view_;
     d.depthLoadOp = wgpu::LoadOp::Clear;
     d.depthStoreOp = wgpu::StoreOp::Store;
     d.depthClearValue = 0.0f;
+    d.stencilLoadOp = wgpu::LoadOp::Clear;
+    d.stencilStoreOp = wgpu::StoreOp::Discard;
+    d.stencilClearValue = 0;
     wgpu::RenderPassDescriptor rp{};
     rp.colorAttachmentCount = 2;
     rp.colorAttachments = c;
     rp.depthStencilAttachment = &d;
     wgpu::RenderPassEncoder pass = enc.BeginRenderPass(&rp);
     pass.SetBindGroup(0, scene_group_);
+    pass.SetStencilReference(1);
     pass.SetPipeline(mesh_prepass_);
     draw_meshes(pass, picked_meshes);
     draw_items(pass, true);

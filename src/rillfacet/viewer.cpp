@@ -38,7 +38,9 @@ static glm::vec4 srgba(float r, float g, float b, float a = 1.0f) { return {r, g
 
 Viewer::Viewer(const ViewerOptions& options) : options_(options) {
   gpu_ = std::make_unique<Gpu>();
-  if (!gpu_->init()) return;
+  GpuOptions gpu_options;
+  gpu_options.optional_features = {wgpu::FeatureName::Depth32FloatStencil8};  // prepass depth + stencil
+  if (!gpu_->init(gpu_options)) return;
   shaders_ = std::make_unique<ShaderLibrary>(shader_dir());
   renderer_ = std::make_unique<Renderer>(*gpu_, *shaders_);
 
