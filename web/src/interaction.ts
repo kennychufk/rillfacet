@@ -107,7 +107,13 @@ export class Interaction {
     });
     c.addEventListener("wheel", (e) => {
       e.preventDefault();
-      const steps = e.deltaMode === 1 ? -e.deltaY / 3 : e.deltaMode === 2 ? -e.deltaY : -e.deltaY / 100;
+      // Lines (Firefox): their number per notch follows the scroll speed settings;
+      // wheelDeltaY (not in TypeScript's DOM types) is 120 per notch.
+      const steps = e.deltaMode === 1 ? (e as WheelEvent & { wheelDeltaY: number }).wheelDeltaY / 120
+        : e.deltaMode === 2 ? -e.deltaY : -e.deltaY / 100;
+      // Extensions (Logitech SetPoint) dispatch "wheel" events without deltas:
+      // NaN steps would stick in the camera distance.
+      if (!Number.isFinite(steps)) return;
       this.camera.dolly(steps);
       this.onDirty();
     }, { passive: false });
