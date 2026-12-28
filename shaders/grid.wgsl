@@ -69,9 +69,10 @@ fn plane_hit(ndc: vec2f) -> PlaneHit {
 // Coverage (0..1) of lines every `spacing` world units, `width_px` wide.
 // Each direction fades out once its lines get closer than a few pixels on
 // screen, which is what happens to one direction first at grazing angles.
-fn lines(p: vec2f, spacing: f32, width_px: f32) -> f32 {
+// `dp` is fwidth(p): that of p / spacing would jump where the spacing changes.
+fn lines(p: vec2f, dp: vec2f, spacing: f32, width_px: f32) -> f32 {
   let coord = p / spacing;
-  let w = max(fwidth(coord), vec2f(1e-8));
+  let w = max(dp / spacing, vec2f(1e-8));
   let dist = abs(fract(coord - 0.5) - 0.5) / w;
   let keep = smoothstep(vec2f(2.5), vec2f(7.0), 1.0 / w);  // pixels between lines
   let cov = (1.0 - smoothstep(vec2f(width_px * 0.5 - 0.5), vec2f(width_px * 0.5 + 0.5), dist)) * keep;
@@ -95,17 +96,18 @@ fn fs_main(in: VsOut) -> ColorOut {
   // Pick the decade whose cells are ~12 px wide here. Four decades are drawn
   // and their weights cross-fade, so nothing pops while zooming: as `fade`
   // goes 0 -> 1, every level's weight moves to the next finer level's.
-  let footprint = max(length(fwidth(g.uv)), 1e-8);
+  let duv = fwidth(g.uv);
+  let footprint = max(length(duv), 1e-8);
   let level = log2(footprint * 12.0) / log2(10.0);
   let base = pow(10.0, floor(level));
   let fade = fract(level);
   let wa = frame.grid_minor.a * 0.5;
   let wb = frame.grid_minor.a;
   let wc = frame.grid_major.a;
-  let a0 = lines(g.uv, base, 1.0) * wa * (1.0 - fade);
-  let a1 = lines(g.uv, base * 10.0, 1.0) * mix(wb, wa, fade);
-  let a2 = lines(g.uv, base * 100.0, 1.25) * mix(wc, wb, fade);
-  let a3 = lines(g.uv, base * 1000.0, 1.25) * wc * fade;
+  let a0 = lines(g.uv, duv, base, 1.0) * wa * (1.0 - fade);
+  let a1 = lines(g.uv, duv, base * 10.0, 1.0) * mix(wb, wa, fade);
+  let a2 = lines(g.uv, duv, base * 100.0, 1.25) * mix(wc, wb, fade);
+  let a3 = lines(g.uv, duv, base * 1000.0, 1.25) * wc * fade;
   let au = axis_line(g.uv.y, 2.0);  // the u axis is the line v = 0
   let av = axis_line(g.uv.x, 2.0);
 
