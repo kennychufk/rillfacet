@@ -11,7 +11,7 @@ ARG MANYLINUX=quay.io/pypa/manylinux_2_28_x86_64
 # The web client (web/, not committed), built once from the lockfile into
 # /src/python/rillfacet/web/static; every wheel ships this copy
 # (RILLFACET_WEB_DIST), so the wheel images need no Node.
-FROM node:22-slim AS web
+FROM node:24-slim AS web
 WORKDIR /src
 COPY web/package.json web/package-lock.json web/
 RUN cd web && npm ci --no-audit --no-fund
