@@ -11,6 +11,12 @@
 # publisher at https://test.pypi.org/manage/account/publishing/ and
 # https://pypi.org/manage/account/publishing/. A version can be uploaded to PyPI
 # only once: bump `version` in pyproject.toml before tagging.
+#
+# TEMPORARY (since 2026-12-28, revisit in February 2027): build-macos is optional,
+# because GitHub is short of macOS arm64 runners. If it fails or gets no runner,
+# the other wheels are still published, without the macOS ones. To require it
+# again, remove its `continue-on-error` and the build-macos-tolerant `if`s of the
+# publish jobs (see "TEMPORARY" below).
 name: wheels
 
 on:
@@ -43,6 +49,7 @@ jobs:
 
   build-macos:
     runs-on: macos-15
+    continue-on-error: true  # TEMPORARY: optional, see the top
     env:
       MACOSX_DEPLOYMENT_TARGET: "12.0"
     steps:
@@ -110,7 +117,13 @@ jobs:
 
   publish-testpypi:
     needs: [build, build-macos, build-windows]
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    # TEMPORARY: waits for build-macos but ignores its result. Without a status
+    # function such as !cancelled(), a failed job anywhere up the `needs` chain
+    # skips this one; hence also the `if`s of the two jobs below.
+    # Was: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      !cancelled() && needs.build.result == 'success' && needs.build-windows.result == 'success' &&
+      (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-24.04
     environment: testpypi
     permissions:
@@ -128,7 +141,8 @@ jobs:
 
   publish-pypi:
     needs: publish-testpypi
-    if: startsWith(github.ref, 'refs/tags/v')
+    # TEMPORARY, was: startsWith(github.ref, 'refs/tags/v')
+    if: ${{ !cancelled() && needs.publish-testpypi.result == 'success' && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-24.04
     environment: pypi
     permissions:
@@ -144,7 +158,8 @@ jobs:
   # A GitHub release for the tag with the same wheels, once they are on PyPI.
   github-release:
     needs: publish-pypi
-    if: startsWith(github.ref, 'refs/tags/v')
+    # TEMPORARY, was: startsWith(github.ref, 'refs/tags/v')
+    if: ${{ !cancelled() && needs.publish-pypi.result == 'success' && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
