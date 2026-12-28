@@ -35,105 +35,26 @@ import compositeSrc from "./shaders/native_composite.wgsl";
 import linesSrc from "./shaders/native_lines.wgsl";
 import textSrc from "./shaders/native_text.wgsl";
 import { type Arr } from "./protocol";
-import { Camera, invert, lookAt, mul, type Vec3 } from "./math";
+import { defaultSettings, F, fillFrame, type Overlay, packColor, rulers, type SceneObject, sceneLabels, type StyleName } from "./frame";
+import { Camera, type Vec3 } from "./math";
 import { BoxGeo, type Geo, PointsGeoImpl, RigidGeo } from "./geometry";
 import { type ElementRef, GROUND_ID, type IdPixel, PickMode } from "./selection";
-import { formatLength, GLYPH_FLOATS, type FontInfo, type Label, loadFont, niceStep, pyFormat, TextLayout } from "./text";
+import { formatLength, GLYPH_FLOATS, type FontInfo, type Label, loadFont, TextLayout } from "./text";
 import { buildEnvironment, type GpuEnvironment, makeEnvironment, makeMatcap } from "./environment";
 
-// Float offsets into the Frame uniform (shaders/common/frame.wgsl).
-const F = {
-  view: 0, proj: 16, viewProj: 32, invViewProj: 48, invProj: 64, invView: 80, lightViewProj: 96,
-  cameraPos: 112, viewport: 116, sunDir: 120, bgTop: 124, bgBottom: 128, gridMinor: 132,
-  gridMajor: 136, gridParams: 140, gridPlane: 144, axisU: 148, axisV: 152, wire: 156,
-  wireMode: 160, select: 164, active: 168, outline: 172, style: 176, style2: 180, env: 184,
-  ao: 188, post: 192, slice: 196, sh: 200, size: 236,
-};
 const SAMPLES = 4;
 const SHADOW_SIZE = 2048;
 const HDR: GPUTextureFormat = "rgba16float";
 const DEPTH: GPUTextureFormat = "depth32float";
 
-export type StyleName = "studio" | "matcap" | "pbr" | "technical";
-export const STYLES: [StyleName, string][] = [
-  ["studio", "Studio"], ["matcap", "MatCap"], ["pbr", "Environment PBR"], ["technical", "Technical"],
-];
 const SOURCES: Record<StyleName, [string, string]> = {
   studio: [rigidStudio, dynStudio], matcap: [rigidMatcap, dynMatcap],
   pbr: [rigidPbr, dynPbr], technical: [rigidTechnical, dynTechnical],
 };
 
-// RenderSettings (renderer.h), the parts the web viewer uses.
-export interface DisplaySettings {
-  shading: "solid" | "wireframe";
-  style: StyleName; // solid shading look
-  wireframe: boolean; // edge overlay on solid shading
-  wireWidth: number; // px
-  flatEdgeAngle: number; // hide edges between faces closer than this (deg); 0 = all edges
-  wireObjectColors: boolean; // wireframe shading: wires take the object's colors
-  faceOpacity: number; // wireframe shading: faint face fill (Blender's X-ray alpha)
-  shadows: boolean; shadowStrength: number;
-  ssao: boolean; aoStrength: number; aoRadius: number;
-  outline: number; outlineWidth: number; // 0 off, 1 silhouettes, 2 + creases
-  exposure: number;
-  grid: boolean; groundShadow: boolean;
-  studioSpecular: number; studioWrap: number; studioAmbient: number;
-  matcap: number; matcapTint: number;
-  environment: number; envIntensity: number; envRotation: number; // degrees
-  goochShift: number; goochContrast: number;
-  slice: { enabled: boolean; axis: number; offset: number; flip: boolean; show: boolean };
-}
-
-export function defaultSettings(): DisplaySettings {
-  return {
-    shading: "solid", style: "studio", wireframe: false, wireWidth: 1, flatEdgeAngle: 0,
-    wireObjectColors: false, faceOpacity: 0, shadows: true, shadowStrength: 0.6, ssao: true, aoStrength: 0.8, aoRadius: 0.35,
-    outline: 1, outlineWidth: 1, exposure: 1, grid: true, groundShadow: true,
-    studioSpecular: 0.35, studioWrap: 0.35, studioAmbient: 0.38, matcap: 0, matcapTint: 1,
-    environment: 0, envIntensity: 1, envRotation: 0, goochShift: 1, goochContrast: 0.8,
-    slice: { enabled: false, axis: 0, offset: 0, flip: false, show: true },
-  };
-}
-
-// RenderSettings::apply_style_defaults: the toggles each style looks best with.
-export function applyStyleDefaults(s: DisplaySettings, style: StyleName) {
-  s.style = style;
-  const d = { studio: [0.8, 1], matcap: [0.6, 0], pbr: [0.7, 0], technical: [0.45, 2] }[style];
-  s.ssao = true;
-  s.aoStrength = d[0];
-  s.shadows = true;
-  s.outline = d[1];
-}
-
 // Per-object display (Structure::visible / opacity / sliced, QuantityStructure::metallic / roughness).
 export interface ObjectDisplay { visible: boolean; opacity: number; sliced: boolean; metallic: number; roughness: number }
 const defaultDisplay = (): ObjectDisplay => ({ visible: true, opacity: 1, sliced: true, metallic: 0, roughness: 0.45 });
-
-const SUN_DIR: Vec3 = [0.25, -0.35, 1.0];
-export const GROUND = 0;
-
-const srgbToLinear = (c: number) =>
-  c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
-const lin = (r: number, g: number, b: number, a = 1) => [srgbToLinear(r), srgbToLinear(g), srgbToLinear(b), a];
-
-export function packColor(r: number, g: number, b: number, a = 1): number {
-  const q = (x: number) => Math.max(0, Math.min(255, Math.round(x * 255)));
-  return (q(r) | (q(g) << 8) | (q(b) << 16) | (q(a) << 24)) >>> 0;
-}
-
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-export type SceneObject = { kind: string; name: string; attrs: any; arrays: Record<string, Arr> };
-
-// Where the grid is drawn (renderer.cpp grid_plane): normally the ground; in
-// an axis-aligned orthographic side view, the view plane through the origin,
-// behind everything (Blender behavior): YZ looking along X, XZ along Y.
-export interface GridPlane { normal: number; u: number; v: number; offset: number; background: boolean }
-
-export function gridPlane(cam: Camera): GridPlane {
-  const axis = cam.alignedAxis();
-  if (cam.ortho && (axis === 0 || axis === 1)) return { normal: axis, u: axis === 0 ? 1 : 0, v: 2, offset: 0, background: true };
-  return { normal: 2, u: 0, v: 1, offset: GROUND, background: false };
-}
 
 // Selection flags of one object (Renderer::sync's MeshSelection).
 interface ObjectSelection { faces: number[]; segments: number[]; activeFace: number; activeSegment: number }
@@ -183,10 +104,6 @@ type Gpu = RigidGpu | DynGpu | LabelSet;
 type Geometry = RigidGpu | DynGpu;
 
 const PARAMS_SIZE = 32; // Params in rigid.wgsl / dynamic.wgsl
-
-// Extra overlay items drawn this frame (Overlay in overlay.h): line items
-// (OverlayLine, 16 floats each) and labels.
-export interface Overlay { lines: number[]; labels: Label[] }
 
 export class Renderer {
   camera = new Camera();
@@ -794,16 +711,9 @@ export class Renderer {
     const key = `${o.poseVersion}/${this.isolated}/${this.hiddenVersion}`;
     const c = this.rigidBounds.get(o);
     if (c?.key === key) return c;
-    const lo: Vec3 = [Infinity, Infinity, Infinity], hi: Vec3 = [-Infinity, -Infinity, -Infinity];
-    for (let i = 0; i < geo.numVertices; i++) {
-      if (!geo.segmentVisible(geo.segmentOfVertex(i))) continue;
-      const w = geo.vertex(i);
-      for (let k = 0; k < 3; k++) {
-        if (w[k] < lo[k]) lo[k] = w[k];
-        if (w[k] > hi[k]) hi[k] = w[k];
-      }
-    }
-    const out = { key, lo, hi };
+    const b = geo.bounds();
+    if (!b) return null;
+    const out = { key, lo: b[0], hi: b[1] };
     this.rigidBounds.set(o, out);
     return out;
   }
@@ -821,7 +731,7 @@ export class Renderer {
       if (o.kind !== "labels" && !this.shown(name)) continue;
       if (o.kind === "rigid") {
         const b = this.boundsOf(o);
-        if (b && Number.isFinite(b.lo[0])) {
+        if (b) {
           add(b.lo);
           add(b.hi);
         }
@@ -833,82 +743,15 @@ export class Renderer {
     return Number.isFinite(lo[0]) ? [lo, hi] : null;
   }
 
-  // SlicePlane::equation: (n, d), points with dot(n, x) > d are cut away.
-  private sliceEquation(): number[] {
-    const sl = this.settings.slice;
-    const n = [0, 0, 0];
-    n[sl.axis] = sl.flip ? -1 : 1;
-    return [...n, sl.flip ? -sl.offset : sl.offset];
-  }
-
   private get wireMode() {
     return this.settings.shading === "wireframe";
   }
 
   private writeFrame() {
-    const [w, h] = this.size;
-    const S = this.settings;
-    const f = this.frame;
-    const cam = this.camera;
-    const view = cam.view();
-    const proj = cam.proj(w / h);
-    const vp = mul(proj, view);
-    f.set(view, F.view);
-    f.set(proj, F.proj);
-    f.set(vp, F.viewProj);
-    f.set(invert(vp), F.invViewProj);
-    f.set(invert(proj), F.invProj);
-    f.set(invert(view), F.invView);
-    const eye = cam.eye();
-    f.set([eye[0], eye[1], eye[2], cam.ortho ? 1 : 0], F.cameraPos);
-    f.set([w, h, 1 / w, 1 / h], F.viewport);
-
-    // Sun shadow: orthographic box around everything visible and the ground below.
-    const pbr = S.style === "pbr" && this.env;
-    const sd = pbr ? this.env!.sunDir : SUN_DIR;
-    const l = Math.hypot(...sd);
-    const sun: Vec3 = [sd[0] / l, sd[1] / l, sd[2] / l];
-    const b = this.bounds() ?? [[...cam.target] as Vec3, [...cam.target] as Vec3];
-    const lo = b[0], hi = b[1];
-    lo[2] = Math.min(lo[2], GROUND);
-    const c: Vec3 = [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2];
-    const r = 0.5 * Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]) * 1.05 + 0.05;
-    const up: Vec3 = Math.abs(sun[2]) > 0.99 ? [0, 1, 0] : [0, 0, 1];
-    const lv = lookAt([c[0] + sun[0] * 2 * r, c[1] + sun[1] * 2 * r, c[2] + sun[2] * 2 * r], c, up);
-    f.set(mul(orthoZO(-r, r, -r, r, 0, 4 * r), lv), F.lightViewProj);
-    f.set([sun[0], sun[1], sun[2], S.shadowStrength], F.sunDir);
-
-    // Dark theme (Renderer::fill_frame).
-    const wire = this.wireMode;
-    const gp = gridPlane(cam);
-    f.set(lin(0.235, 0.243, 0.259), F.bgTop);
-    f.set(lin(0.114, 0.118, 0.129), F.bgBottom);
-    f.set(lin(0.62, 0.64, 0.68, 0.2), F.gridMinor);
-    f.set(lin(0.74, 0.76, 0.8, 0.42), F.gridMajor);
-    f.set([gp.offset, Math.max(cam.distance * 12, 8), S.grid ? 1 : 0, S.groundShadow && !wire ? 1 : 0], F.gridParams);
-    f.set([gp.normal, gp.background ? 1 : 0, gp.u, gp.v], F.gridPlane);
-    const axisColors = [lin(0.92, 0.26, 0.34, 0.85), lin(0.52, 0.8, 0.2, 0.85), lin(0.24, 0.52, 0.96, 0.85)];
-    f.set(axisColors[gp.u], F.axisU);
-    f.set(axisColors[gp.v], F.axisV);
-    // Wires: dark over shaded surfaces; in wireframe shading they contrast with
-    // the background instead.
-    if (wire) f.set([...lin(0.7, 0.72, 0.76).slice(0, 3), Math.max(S.wireWidth, 1)], F.wire);
-    else f.set([...lin(0.05, 0.05, 0.06).slice(0, 3), S.wireframe ? S.wireWidth : 0], F.wire);
-    f.set([wire ? 1 : 0, S.faceOpacity, S.wireObjectColors ? 1 : 0, 0], F.wireMode);
-    f.set(lin(1, 0.63, 0.2), F.select);
-    f.set(lin(1, 0.88, 0.62), F.active);
-    f.set(lin(0.02, 0.02, 0.025, 0.85), F.outline);
-    // Wireframe shading has no surfaces to shadow, occlude or outline.
-    f.set([S.ssao && !wire ? S.aoStrength : 0, S.exposure, S.shadows && !wire ? 1 : 0, wire ? 0 : S.outline], F.style);
-    const style2 = { studio: [S.studioSpecular, S.studioWrap, S.studioAmbient, 0], matcap: [S.matcapTint, 0, 0, 0],
-      pbr: [0, 0, 0, 0], technical: [S.goochShift, S.goochContrast, 0, 0] }[S.style];
-    f.set(style2, F.style2);
-    f.set([(S.envRotation * Math.PI) / 180, S.envIntensity, (this.env?.mips ?? 1) - 1, 0], F.env);
-    f.set([S.aoRadius, 0.02, 1, 0], F.ao);
-    f.set([S.style === "pbr" ? 1 : 0, S.outlineWidth, 0, 0], F.post);
-    f.set(this.sliceEquation(), F.slice);
-    f.set(this.env ? this.env.sh : new Float32Array(36), F.sh);
-    this.device.queue.writeBuffer(this.frameBuf, 0, f);
+    fillFrame(this.frame, {
+      camera: this.camera, settings: this.settings, size: this.size, bounds: this.bounds(), env: this.env,
+    });
+    this.device.queue.writeBuffer(this.frameBuf, 0, this.frame);
   }
 
   // Per-object uniforms (flags: cut by the slice plane; material) and the
@@ -994,74 +837,13 @@ export class Renderer {
     const labels: Label[] = [];
     for (const o of this.objects.values()) {
       if (o.kind !== "labels") continue;
-      const a = o.obj.attrs;
-      const anchors = o.obj.arrays.anchors.data;
-      const n = anchors.length / 3;
-      for (let i = 0; i < n; i++) {
-        const text = a.texts ? String(a.texts[i]) : o.values ? pyFormat(a.fmt, o.values[i]) : "";
-        if (!text) continue;
-        const anchor: Vec3 = [anchors[3 * i], anchors[3 * i + 1], anchors[3 * i + 2]];
-        if (this.isolated >= 0 && this.envOf(anchor[0], anchor[1]) !== this.isolated) continue;
-        labels.push({ text, anchor, color: a.color, align: a.align, worldHeight: a.world_height, sizePx: a.size_px });
-      }
+      for (const l of sceneLabels(o.obj, o.values))
+        if (this.isolated < 0 || this.envOf(l.anchor[0], l.anchor[1]) === this.isolated) labels.push(l);
     }
-    if (this.settings.grid) labels.push(...this.rulers());
+    if (this.settings.grid) labels.push(...rulers(this.camera, this.size, this.settings.theme === "dark"));
     labels.push(...extra);
     const out: number[] = [];
     this.text.layout(labels, this.view(), out);
-    return out;
-  }
-
-  // Grid rulers: labelled ticks along the grid plane's two axes, or along
-  // grid lines through the view target when an axis is off screen
-  // (Viewer::build_overlays, dark theme).
-  private rulers(): Label[] {
-    const [W, H] = this.size;
-    const cam = this.camera;
-    const gp = gridPlane(cam);
-    const at = (a: number, b: number): Vec3 => {
-      const p: Vec3 = [0, 0, 0];
-      p[gp.normal] = gp.offset;
-      p[gp.u] = a;
-      p[gp.v] = b;
-      return p;
-    };
-    const project = cam.projector(W, H);
-    const onScreen = (p: Vec3): [number, number] | null => {
-      const q = project(p);
-      return (cam.ortho || q[2] < 0) && q[0] > 8 && q[1] > 8 && q[0] < W - 8 && q[1] < H - 8 ? [q[0], q[1]] : null;
-    };
-    const tu = cam.target[gp.u], tv = cam.target[gp.v];
-    const step = niceStep(cam.pixelSizeAt(at(tu, tv), H) * 90);
-    const halo = [0.05, 0.05, 0.06, 0.75];
-    const colors = [[0.98, 0.66, 0.7, 1], [0.74, 0.9, 0.56, 1], [0.62, 0.78, 1, 1]];
-    const out: Label[] = [];
-    for (let axis = 0; axis < 2; axis++) { // 0: along the u axis, 1: along the v axis
-      const visible = onScreen(axis === 0 ? at(tu, 0) : at(0, tv)) !== null;
-      const line = visible ? 0 : Math.round((axis === 0 ? tv : tu) / step) * step;
-      const center = axis === 0 ? tu : tv;
-      const color = colors[axis === 0 ? gp.u : gp.v];
-      // A vertical axis in a side view gets its labels to the right.
-      const beside = gp.background && axis === 1;
-      let first: [number, number] = [-1e9, -1e9];
-      for (const dir of [1, -1]) {
-        let last = first;
-        for (let k = dir > 0 ? 0 : -1; Math.abs(k) <= 12; k += dir) {
-          const v = (Math.round(center / step) + k) * step;
-          const p = axis === 0 ? at(v, line) : at(line, v);
-          const s = onScreen(p);
-          if (!s) continue;
-          if (Math.hypot(s[0] - last[0], s[1] - last[1]) < 44) break;
-          last = s;
-          if (k === 0) first = s;
-          if (Math.abs(v) < 1e-9 * step && axis === 1) continue; // origin labelled once
-          out.push({
-            text: formatLength(v, step), anchor: p, color, align: beside ? [0, 0.5] : [0.5, 0],
-            offset: beside ? [8, 0] : [0, 6], worldHeight: 0, sizePx: 12, halo, hiddenAlpha: 0,
-          });
-        }
-      }
-    }
     return out;
   }
 
@@ -1246,19 +1028,6 @@ export class Renderer {
       if (o.kind !== "labels" && o.id === id) return o.kind === "rigid" ? o.geo : (o.points ?? o.geo);
     return undefined;
   }
-}
-
-// glm::orthoRH_ZO (column-major).
-function orthoZO(l: number, r: number, b: number, t: number, n: number, f: number): Float32Array {
-  const m = new Float32Array(16);
-  m[0] = 2 / (r - l);
-  m[5] = 2 / (t - b);
-  m[10] = -1 / (f - n);
-  m[12] = -(r + l) / (r - l);
-  m[13] = -(t + b) / (t - b);
-  m[14] = -n / (f - n);
-  m[15] = 1;
-  return m;
 }
 
 function align4(n: number) {

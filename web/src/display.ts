@@ -5,8 +5,8 @@
 // (see-through), "cut by the slice plane" and, in Environment PBR,
 // metallic / roughness. Settings are remembered in this browser.
 import { ENVIRONMENTS, MATCAPS, matcapDefaultTint } from "./environment";
-import { applyStyleDefaults, defaultSettings, type DisplaySettings, type ObjectDisplay, type Renderer,
-  type StyleName, STYLES } from "./renderer";
+import { applyStyleDefaults, defaultSettings, type DisplaySettings, type StyleName, STYLES } from "./frame";
+import { type ObjectDisplay, type Renderer } from "./renderer";
 
 const KEY = "rillfacet.display.v1";
 

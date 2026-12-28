@@ -7,7 +7,7 @@
 // asked for (ImageTrack).
 import { type Arr, type TypedArray } from "./protocol";
 import type { Series, SeriesSource } from "./panel";
-import { type SceneObject } from "./renderer";
+import { type SceneObject } from "./frame";
 import { type Vec3 } from "./math";
 
 interface PoseInfo {

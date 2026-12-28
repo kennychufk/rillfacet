@@ -543,6 +543,32 @@ select, hiding, measuring, wireframe shading, axis views and the gizmo, and
 the Display and Inspect panels. Web only: double-click shows one env alone
 (Esc: all), and the right panel lists the focused env's channels.
 
+Clips in web pages: `rillfacet.web.clip.write_clip(path, record,
+tick_seconds=...)` writes a finished `Recorder` as one `.rfclip` file that any
+page plays as a small 3D viewer, with WebGL2 and no server:
+
+```html
+<rillfacet-clip src="slide.rfclip" label="Boxes sliding to a stop">
+  <video controls src="slide.mp4" preload="none"></video>   <!-- fallback -->
+</rillfacet-clip>
+<script type="module" src="rillfacet/rillfacet-embed.js"></script>
+```
+
+Copy the directory `rillfacet.web.clip.embed_dir()` next to the page for the
+script and its label font. Attributes: `theme` (`light` / `dark`; default: the
+page's background), `speed`, `paused`. It starts at the scene's `look_at`, plays
+while on screen and loops. The navigation is that of three.js OrbitControls:
+drag orbits, right drag or Shift / Ctrl / Cmd + drag pans, Ctrl / Cmd + wheel
+zooms (the plain wheel scrolls the page, except in fullscreen), double-click
+resets; on touch, one finger orbits, two pan and zoom, and a vertical swipe
+scrolls the page. Where the browser has no fullscreen for page elements (iPhones),
+the button makes the viewer fill the window. The children show when WebGL2 or the
+clip is missing.
+The renderer (`web/src/gl/`) draws the Studio style with solid shading; opacity
+is ignored and polylines are not drawn. Its GLSL is a port of the WGSL, which
+stays the reference: port shader changes too, and check them with
+`web/tools/golden_gl.py EVALS_DIR RECORD_ID OUT_DIR --ticks T ...`.
+
 The built client is not committed (`python/rillfacet/web/static/` is
 ignored). `pip install .` / `pip wheel .` build it into the wheel with npm
 (`npm ci`, then `npm run build`; CMakeLists.txt reruns it when `web/` or

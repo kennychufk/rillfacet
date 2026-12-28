@@ -5,7 +5,8 @@
 // hud: view name, grid spacing, frame rate, measure hint, scale bar).
 import { type Interaction } from "./interaction";
 import { type Camera, type Vec3, type ViewPreset } from "./math";
-import { gridPlane, type Renderer } from "./renderer";
+import { gridPlane } from "./frame";
+import { type Renderer } from "./renderer";
 import { MeasureTool } from "./selection";
 import { formatLength, niceStep } from "./text";
 

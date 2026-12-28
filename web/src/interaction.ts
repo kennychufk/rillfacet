@@ -27,7 +27,7 @@ import {
   MeasureTool, pickedKind, pickElement, PickMode, refineHit, resolveAnchor, segmentBounds, Selection,
 } from "./selection";
 import { type Label } from "./text";
-import { GROUND } from "./renderer";
+import { GROUND } from "./frame";
 
 const SELECT = [1.0, 0.63, 0.2, 1];
 const ACTIVE = [1.0, 0.93, 0.75, 1];

@@ -43,7 +43,7 @@ import numpy as np
 __all__ = ["Scene", "Backend", "NativeBackend", "RigidMesh", "Boxes",
            "Points", "Polyline", "Labels", "Material", "Light",
            "Background", "CameraSensor", "Images", "box_mesh", "skin",
-           "compose", "as_scene"]
+           "compose", "segment_palette", "as_scene"]
 
 
 def _host(a, dtype=np.float32) -> np.ndarray:
@@ -95,6 +95,16 @@ def skin(local, vertex_body, poses):
     t, qv, qw = p[..., :3], p[..., 3:6], p[..., 6:7]
     u = 2.0 * cross(qv, local[None])
     return t + local[None] + qw * u + cross(qv, u)
+
+
+def segment_palette(n):
+    """``[n, 3]`` distinct colors, the native viewer's default segment colors
+    (``SurfaceMesh::set_segments``): golden-ratio hue steps, soft
+    saturation."""
+    h = np.mod(0.61803398875 * np.arange(n) + 0.08, 1.0)
+    rgb = np.clip(np.stack([np.abs(h * 6 - 3) - 1, 2 - np.abs(h * 6 - 2),
+                            2 - np.abs(h * 6 - 4)], axis=-1), 0.0, 1.0)
+    return ((0.92 * 0.45 + 0.55 * rgb) * 0.95).astype(np.float32)
 
 
 def compose(a, b):

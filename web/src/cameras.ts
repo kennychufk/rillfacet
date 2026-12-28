@@ -3,7 +3,7 @@
 // column per view, rillfacet/web/images.py) is cut into tiles on a canvas:
 // every shown env, or the focused env's views alone, large. Pixels stay
 // square: these are the images themselves, not a smoothed picture of them.
-import { type SceneObject } from "./renderer";
+import { type SceneObject } from "./frame";
 
 export interface ImagesInfo { name: string; instances: number; views: string[]; height: number; width: number }
 

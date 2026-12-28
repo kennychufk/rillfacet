@@ -1,0 +1,35 @@
+:host { display: block; position: relative; aspect-ratio: 16 / 9; overflow: hidden; border-radius: 6px;
+  font: 12px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+:host([hidden]) { display: none; }
+.stage { --panel: rgba(28, 29, 33, 0.82); --text: #e4e6ea; --muted: #9aa0a8; --line: #34363c; --accent: #4d8fd6;
+  position: absolute; inset: 0; background: linear-gradient(#3c3e42, #1d1e21); color: var(--text); }
+.stage.light { --panel: rgba(255, 255, 255, 0.86); --text: #24262b; --muted: #626873; --line: #cfd4dc; --accent: #2a6fbb;
+  background: linear-gradient(#f6f7f9, #d1d5db); }
+.stage.filling { position: fixed; z-index: 2147483647; width: auto; height: auto; margin: 0; border: 0; padding: 0;
+  overflow: hidden; touch-action: none; }
+.filling .bar { bottom: max(8px, env(safe-area-inset-bottom)); }
+canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; cursor: grab; outline: none;
+  user-select: none; -webkit-user-select: none; }
+canvas:active { cursor: grabbing; }
+canvas:focus-visible { box-shadow: inset 0 0 0 2px var(--accent); }
+.bar { position: absolute; left: 8px; right: 8px; bottom: 8px; display: flex; align-items: center; gap: 8px;
+  padding: 2px 6px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; transition: opacity 0.2s; }
+@media (hover: hover) {
+  .playing .bar { opacity: 0; }
+  .stage:hover .bar, .bar:focus-within { opacity: 1; }
+}
+button { all: unset; box-sizing: border-box; width: 28px; height: 28px; display: grid; place-items: center;
+  border-radius: 5px; cursor: pointer; flex: none; }
+button:hover { background: color-mix(in srgb, var(--text) 12%, transparent); }
+button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+svg { width: 16px; height: 16px; fill: currentColor; }
+input { flex: 1; min-width: 0; height: 20px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+.time { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.hint { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); padding: 6px 12px; pointer-events: none;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 8px; opacity: 0; transition: opacity 0.25s; }
+.hint.on { opacity: 1; }
+slot { display: none; }
+.failed .stage { display: none; }
+.failed slot { display: block; }
+.failed p { margin: 0; padding: 12px; }
+@media (prefers-reduced-motion: reduce) { .bar, .hint { transition: none; } }

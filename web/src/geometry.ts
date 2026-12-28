@@ -13,7 +13,7 @@
 //
 // Positions are world space with the display grid offsets applied.
 import { type Vec3 } from "./math";
-import { type SceneObject } from "./renderer";
+import { type SceneObject } from "./frame";
 
 export interface MeshGeo {
   kind: "mesh";
@@ -111,7 +111,7 @@ export class RigidGeo implements MeshGeo {
   readonly faceBody: Uint32Array;
   readonly bodyOffsets: Int32Array;
   readonly offsets: Float32Array; // [instances, 4]
-  readonly edges: ReturnType<typeof buildEdges>;
+  private edgeTable: ReturnType<typeof buildEdges> | null = null;
   poses: Float32Array | null = null; // [instances, B, 7]
   appVisible: Uint8Array; // per segment, as sent
   userHidden: Uint8Array; // per segment (H)
@@ -135,7 +135,6 @@ export class RigidGeo implements MeshGeo {
     this.offsets = new Float32Array(this.instances * 4);
     for (let k = 0; k < this.instances; k++)
       for (let i = 0; i < 3; i++) this.offsets[k * 4 + i] = a.offsets.data[k * 3 + i];
-    this.edges = buildEdges(this.tris, this.T);
     const S = this.instances * this.B;
     const vis = a.segment_visible?.data;
     this.appVisible = new Uint8Array(S).map((_, s) => (vis && !vis[s] ? 0 : 1));
@@ -144,6 +143,8 @@ export class RigidGeo implements MeshGeo {
     this.instanceNames = o.attrs.instance_names ?? Array.from({ length: this.instances }, (_, k) => `env${k}`);
   }
 
+  // Built on first use: only picking and wires need them.
+  get edges() { return (this.edgeTable ??= buildEdges(this.tris, this.T)); }
   get numVertices() { return this.instances * this.V; }
   get numFaces() { return this.instances * this.T; }
   get numEdges() { return this.instances * (this.edges.edges.length / 2); }
@@ -212,6 +213,36 @@ export class RigidGeo implements MeshGeo {
     return this.segmentVisible(this.segmentOfFace(f));
   }
 
+  // Exact world bounds of the shown bodies' vertices, posed (null: none shown).
+  bounds(): [Vec3, Vec3] | null {
+    const lo: Vec3 = [Infinity, Infinity, Infinity], hi: Vec3 = [-Infinity, -Infinity, -Infinity];
+    const shown = Array.from({ length: this.numSegments }, (_, s) => this.segmentVisible(s));
+    const V = this.V, B = this.B, L = this.local, p = this.poses, body = this.vertexBody;
+    for (let k = 0; k < this.instances; k++) {
+      const ox = this.offsets[4 * k], oy = this.offsets[4 * k + 1], oz = this.offsets[4 * k + 2];
+      for (let v = 0; v < V; v++) {
+        const s = k * B + body[v];
+        if (!shown[s]) continue;
+        let x = L[3 * v], y = L[3 * v + 1], z = L[3 * v + 2];
+        if (p) { // as vertex()
+          const j = 7 * s, qx = p[j + 3], qy = p[j + 4], qz = p[j + 5], qw = p[j + 6];
+          const ux = 2 * (qy * z - qz * y), uy = 2 * (qz * x - qx * z), uz = 2 * (qx * y - qy * x);
+          x += p[j] + qw * ux + (qy * uz - qz * uy);
+          y += p[j + 1] + qw * uy + (qz * ux - qx * uz);
+          z += p[j + 2] + qw * uz + (qx * uy - qy * ux);
+        }
+        x += ox; y += oy; z += oz;
+        if (x < lo[0]) lo[0] = x;
+        if (y < lo[1]) lo[1] = y;
+        if (z < lo[2]) lo[2] = z;
+        if (x > hi[0]) hi[0] = x;
+        if (y > hi[1]) hi[1] = y;
+        if (z > hi[2]) hi[2] = z;
+      }
+    }
+    return lo[0] <= hi[0] ? [lo, hi] : null;
+  }
+
   // Flat-edge bits of the template faces (rigid: computed once per angle).
   flatMask(angle: number): Uint8Array {
     if (this.flat?.angle !== angle) {
@@ -224,8 +255,8 @@ export class RigidGeo implements MeshGeo {
   }
 }
 
-const BOX_CORNERS = [0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 0, 0, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1];
-const BOX_TRIS = [0, 3, 2, 0, 2, 1, 4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4, 1, 2, 6, 1, 6, 5,
+export const BOX_CORNERS = [0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 0, 0, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1];
+export const BOX_TRIS = [0, 3, 2, 0, 2, 1, 4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4, 1, 2, 6, 1, 6, 5,
   2, 3, 7, 2, 7, 6, 3, 0, 4, 3, 4, 7];
 
 // Axis-aligned boxes as one mesh (scene_api.box_mesh), or the boxes the web

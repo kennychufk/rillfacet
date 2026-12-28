@@ -88,6 +88,23 @@ Open `http://<host>:8080/`. It suits physical simulation and reinforcement learn
   <img src="https://media.githubusercontent.com/media/kennychufk/public-assets/main/rillfacet/web.gif" alt="Robots from a training run in the browser" width="640">
 </p>
 
+### In a page
+
+Put a recorded simulation in your docs as a small 3D viewer instead of a video. It needs only WebGL2 and no server; readers drag to look around.
+
+```python
+from rillfacet.web.clip import write_clip
+
+write_clip("slide.rfclip", recorder.finish(), tick_seconds=dt)   # a rillfacet.web.record.Recorder
+```
+
+```html
+<rillfacet-clip src="slide.rfclip"></rillfacet-clip>
+<script type="module" src="rillfacet/rillfacet-embed.js"></script>
+```
+
+The script is in the directory `rillfacet.web.clip.embed_dir()`; see [docs/REFERENCE.md](docs/REFERENCE.md).
+
 ## Requirements
 
 - Linux x86-64 and Python 3.10 or newer.

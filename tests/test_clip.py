@@ -1,0 +1,90 @@
+"""rillfacet.web.clip: records as single files for <rillfacet-clip>.
+
+    PYTHONPATH=python python -m pytest tests -q
+"""
+
+import numpy as np
+import pytest
+
+from rillfacet.scene_api import Material, Scene, box_mesh, segment_palette
+from rillfacet.web.clip import read_clip, write_clip
+from rillfacet.web.record import Recorder
+from rillfacet.web.replay import CHUNK_TICKS, decode_chunk
+
+
+def record(steps=300):
+    """Two bodies (one at rest) with everything a clip keeps or drops."""
+    sc, rec = Scene(), Recorder()
+    v, t = box_mesh([[0, 0, 0], [2, 0, 0]], [[1, 1, 1], [3, 1, 1]])
+    m = sc.rigid_mesh("bodies", v, np.repeat([0, 1], 8), t, [0, 12, 24],
+                      uvs=np.zeros((16, 2)), materials=[Material("paint")])
+    sc.labels("force", [[0, 0, 1]], fmt="{:.1f}")
+    sc.images("cams", 1, ["front"], 4, 4)
+    sc.look_at((5, -5, 3), (0, 0, 0))
+    poses = np.zeros((steps + 1, 1, 2, 7), np.float32)
+    poses[..., 6] = 1.0
+    poses[:, 0, 1, 0] = np.linspace(0.0, 2.0, steps + 1)
+    m.set_poses(poses[0])
+    sc.add_backend(rec)
+    rec.start(sc)
+    for k in range(1, steps + 1):
+        rec.tick(k)
+        m.set_poses(poses[k])
+        sc.objects["force"].set_values([k])
+        sc.objects["cams"].set_images(np.zeros((1, 1, 4, 4, 3), np.uint8))
+    return rec.finish(), poses
+
+
+def test_clip_holds_the_whole_replay(tmp_path):
+    rec, poses = record()
+    msg = read_clip(write_clip(tmp_path / "a.rfclip", rec, tick_seconds=0.02,
+                               name="push"))
+    rp = msg["replay"]
+    assert (rp["name"], rp["duration"], rp["tick_seconds"]) == ("push", 300, 0.02)
+    assert [list(p) for p in rp["scene"]["camera"]] == [[5, -5, 3], [0, 0, 0]]
+    i = next(i for i, t in enumerate(rp["tracks"]) if t["field"] == "poses")
+    pose = rp["tracks"][i]["pose"]
+    assert len(msg["chunks"]) == pose["chunks"] == -(-301 // CHUNK_TICKS)
+    q = np.concatenate([decode_chunk(c) for c in msg["chunks"]])
+    x = (q[:, 0, 0, 0] + 32768.0) / 65535.0 * pose["pos_span"][0] + pose["pos_lo"][0]
+    assert np.abs(x - poses[:, 0, 1, 0]).max() < 1e-4
+    assert pose["static_mask"].tolist() == [1, 0]
+
+
+def test_clip_leaves_out_what_viewers_ignore(tmp_path):
+    rec, _ = record(3)
+    rp = read_clip(write_clip(tmp_path / "a.rfclip", rec, tick_seconds=0.02))["replay"]
+    objs = {o["name"]: o for o in rp["scene"]["objects"]}
+    assert set(objs) == {"bodies", "force"}
+    assert "materials" not in objs["bodies"]["attrs"]
+    assert not {"uvs", "metric_uvs", "triangle_material"} & set(objs["bodies"]["arrays"])
+    assert {t["object"] for t in rp["tracks"]} == {"bodies", "force"}
+    # The record itself is untouched.
+    assert "cams" in {o["name"] for o in rec.snapshot["objects"]}
+
+
+def test_same_record_gives_the_same_bytes(tmp_path):
+    rec, _ = record(5)
+    a, b = (write_clip(tmp_path / n, rec, tick_seconds=0.02) for n in "ab")
+    assert a.read_bytes() == b.read_bytes()
+
+
+def test_read_clip_rejects_other_messages(tmp_path):
+    import gzip
+
+    from rillfacet.web.protocol import encode
+    p = tmp_path / "x"
+    p.write_bytes(gzip.compress(encode(dict(type="hello"))))
+    with pytest.raises(ValueError, match="not a version 1 clip"):
+        read_clip(p)
+
+
+def test_segment_palette_is_the_native_default():
+    import rillfacet
+    v, t = box_mesh(np.arange(15).reshape(5, 3), np.arange(15).reshape(5, 3) + 1)
+    viewer = rillfacet.Viewer(headless=True, width=64, height=64)
+    m = viewer.scene.add_mesh("m")
+    m.set_geometry(v, t.astype(np.uint32))
+    m.set_segments((12 * np.arange(6)).astype(np.uint32), list("abcde"))
+    native = np.array([tuple(m.segment_color(k)) for k in range(5)])
+    np.testing.assert_allclose(segment_palette(5), native, atol=1e-5)
