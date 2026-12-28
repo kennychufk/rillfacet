@@ -6,6 +6,7 @@
 // viewer's (interaction.ts: Blender-style navigation, vertex / edge / face /
 // body selection, measuring, wireframe shading); the selected element's env
 // is the panel's focus. Double-click an env to show it alone (Esc: all).
+// It draws with WebGPU, or WebGL2 where that is missing (backend.ts).
 // The cameras switch shows a scene's Images (cameras.ts) in every mode; off,
 // the server sends this client none.
 import "./style.css";
@@ -13,7 +14,8 @@ import { CameraPanel, imagesInfo, type ImagesInfo } from "./cameras";
 import { LiveHistory, Panel, type SeriesSource, type StreamStats } from "./panel";
 import { type Arr, decode } from "./protocol";
 import { applyStyleDefaults, defaultSettings, type SceneObject } from "./frame";
-import { Renderer } from "./renderer";
+import { createRenderer } from "./backend";
+import { type SceneRenderer } from "./scene";
 import { type Vec3 } from "./math";
 import { Interaction } from "./interaction";
 import { Inspector } from "./inspector";
@@ -39,9 +41,9 @@ const camsBox = $<HTMLInputElement>("cams");
 const evalSetSel = $<HTMLSelectElement>("evalset");
 const cameras = new CameraPanel($("cameras"));
 
-const stats: StreamStats & { mode: Mode; replay: unknown; focus: number; isolated: number; cameras: CameraPanel } = {
+const stats: StreamStats & { mode: Mode; replay: unknown; focus: number; isolated: number; cameras: CameraPanel; backend: string } = {
   status: "connecting", name: "", time: null, frames: 0, dropped: 0, fps: 0, lastFrameAt: 0,
-  mode: "live", replay: null, focus: -1, isolated: -1, cameras,
+  mode: "live", replay: null, focus: -1, isolated: -1, cameras, backend: "",
 };
 // For automated checks (e.g. a CDP screenshot harness), with console errors.
 (window as unknown as { __rillfacet: unknown }).__rillfacet = stats;
@@ -56,7 +58,7 @@ console.error = (...a: unknown[]) => {
 
 type SceneMsg = { objects: SceneObject[]; camera: [Vec3, Vec3] | null; info?: { envs?: number[]; env_total?: number } };
 
-let renderer: Renderer | null = null;
+let renderer: SceneRenderer | null = null;
 let display: DisplayPanel | null = null;
 let ix: Interaction | null = null;
 let inspector: Inspector | null = null;
@@ -561,8 +563,6 @@ function connect() {
   if (style) applyStyleDefaults(r0.settings, style);
   Object.assign(r0.settings, rest);
   Object.assign(r0.settings.slice, slice ?? {});
-  r0.display.clear();
-  for (const [name, d] of Object.entries(objects ?? {})) Object.assign(r0.displayOf(name), d);
   pickEval(id);
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
   for (let k = 0; k < 600; k++) {
@@ -570,6 +570,9 @@ function connect() {
     if (r && r.msg.meta.id === id && r.chunksDone === r.chunksTotal) break;
     await sleep(50);
   }
+  // Now that no other record can draw and leave its defaults.
+  r0.display.clear();
+  for (const [name, d] of Object.entries(objects ?? {})) Object.assign(r0.displayOf(name), d);
   timeline.seek(t);
   renderer!.camera.lookAt(eye, target);
   renderer!.camera.ortho = !!ortho;
@@ -641,9 +644,14 @@ function loop(now: number) {
   requestAnimationFrame(loop);
 }
 
-Renderer.create(canvas)
-  .then((r) => {
+createRenderer(canvas)
+  .then(({ renderer: r, why }) => {
     renderer = r;
+    stats.backend = r.backend;
+    const badge = $("backend");
+    badge.hidden = r.backend === "WebGPU";
+    badge.title = `Drawn with WebGL2${why ? `, because WebGPU is not available: ${why}` : ""}`;
+    canvas.addEventListener("webglcontextlost", () => fail("The browser took the graphics context away. Reload the page."));
     display = new DisplayPanel($("display"), r);
     display.onChange = () => (dirty = true);
     const btn = $("display-btn");

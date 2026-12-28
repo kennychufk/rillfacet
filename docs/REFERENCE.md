@@ -474,7 +474,7 @@ Image tracks (below) are JPEG in their own `images_<track>.bin`; deleting that
 file leaves a record that replays without images.
 
 Web viewer: `rillfacet.web.server.VizServer(host, port)` serves the browser
-client (WebGPU, `web/`) and streams scenes over a WebSocket from inside a
+client (`web/`; WebGPU, or WebGL2 without it) and streams scenes over a WebSocket from inside a
 running process, on one port (the next free one if taken). A
 `StreamBackend(server.stream("live"))` scene backend commits frames when
 `wanted()` — a browser is connected and ready — so an unwatched process pays
@@ -525,8 +525,8 @@ headers. 16 envs x 4 views x 64 x 48 is ~60 KB per step. A `Recorder` logs every
 `set_images`, and a replay sends them on request, from where it left off.
 
 HTTPS: WebGPU needs a secure context, which plain http is only on
-`localhost` (the client says so instead of starting). To open the viewer
-from other machines, give the server a PEM certificate and key:
+`localhost`; elsewhere the client draws with WebGL2. To give other machines
+WebGPU and an encrypted connection, give the server a PEM certificate and key:
 `VizServer(ssl_cert=, ssl_key=)`, or the environment variables
 `RILLFACET_WEB_CERT` / `RILLFACET_WEB_KEY` so every script using the server
 (and `rillfacet.web.replay`) serves https + wss on the same port without a
@@ -542,6 +542,18 @@ edge / face / body selection with the same element numbering, box and x-ray
 select, hiding, measuring, wireframe shading, axis views and the gizmo, and
 the Display and Inspect panels. Web only: double-click shows one env alone
 (Esc: all), and the right panel lists the focused env's channels.
+
+Without WebGPU (an older browser, no adapter, plain http from another machine)
+the client draws the same with WebGL2, and a "WebGL" badge in the top bar says
+why. `?renderer=webgl` or `?renderer=webgpu` in the address forces one. WebGPU
+is the reference: `web/src/gl/` ports its passes, with GLSL ports of the WGSL,
+and both renderers extend `web/src/scene.ts`, which holds the scene, the flags
+and the overlays. After a shader change, port it and compare the two:
+
+```bash
+PYTHONPATH=python python web/tools/golden_gl.py EVALS_DIR RECORD_ID OUT_DIR \
+    --ticks 0 100 --display '{}' '{"style": "pbr"}' '{"shading": "wireframe"}'
+```
 
 Clips in web pages: `rillfacet.web.clip.write_clip(path, record,
 tick_seconds=...)` writes a finished `Recorder` as one `.rfclip` file that any
@@ -564,10 +576,8 @@ resets; on touch, one finger orbits, two pan and zoom, and a vertical swipe
 scrolls the page. Where the browser has no fullscreen for page elements (iPhones),
 the button makes the viewer fill the window. The children show when WebGL2 or the
 clip is missing.
-The renderer (`web/src/gl/`) draws the Studio style with solid shading; opacity
-is ignored and polylines are not drawn. Its GLSL is a port of the WGSL, which
-stays the reference: port shader changes too, and check them with
-`web/tools/golden_gl.py EVALS_DIR RECORD_ID OUT_DIR --ticks T ...`.
+It draws the Studio style with the client's WebGL2 renderer
+(`golden_gl.py --embed` compares it); polylines are not drawn.
 
 The built client is not committed (`python/rillfacet/web/static/` is
 ignored). `pip install .` / `pip wheel .` build it into the wheel with npm

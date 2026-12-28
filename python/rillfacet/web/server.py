@@ -50,10 +50,11 @@ socket. :meth:`VizServer.offer_evals` takes a label per records directory
 See :mod:`rillfacet.web.protocol` for the messages.
 
 HTTPS: WebGPU only runs in a secure context, which plain http is only on
-localhost. To open the viewer from other machines, give the server a
-certificate (``ssl_cert=`` / ``ssl_key=``, PEM files, or the environment
-variables :data:`CERT_ENV` / :data:`KEY_ENV`, so every script using the
-server picks it up); it then serves https and wss on the same port.
+localhost; elsewhere the client falls back to WebGL2. To give other machines
+WebGPU and an encrypted connection, give the server a certificate
+(``ssl_cert=`` / ``ssl_key=``, PEM files, or the environment variables
+:data:`CERT_ENV` / :data:`KEY_ENV`, so every script using the server picks it
+up); it then serves https and wss on the same port.
 """
 from __future__ import annotations
 

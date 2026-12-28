@@ -15,12 +15,8 @@
 // run unchanged; only the geometry shaders are web-specific
 // (shaders/rigid.wgsl: body-local vertices + per-segment poses; dynamic.wgsl:
 // CPU-built boxes; both pull triangles like the native mesh.wgsl and share
-// its fragment stages in surface.wgsl). Display options (DisplaySettings,
-// per-object ObjectDisplay) mirror RenderSettings and the structures'
-// opacity / sliced / metallic / roughness. Selection flags (selected /
-// active faces and bodies, hidden bodies) and the extra overlay lines and
-// labels come from the viewer (interaction.ts); element numbering is the
-// native viewer's (geometry.ts).
+// its fragment stages in surface.wgsl). The scene's CPU side (objects, flags,
+// overlays) is in scene.ts, shared with the WebGL2 renderer (gl/renderer.ts).
 import rigidStudio from "./shaders/rigid.wgsl?style=studio";
 import rigidMatcap from "./shaders/rigid.wgsl?style=matcap";
 import rigidPbr from "./shaders/rigid.wgsl?style=pbr";
@@ -34,13 +30,13 @@ import gridSrc from "./shaders/native_grid.wgsl";
 import compositeSrc from "./shaders/native_composite.wgsl";
 import linesSrc from "./shaders/native_lines.wgsl";
 import textSrc from "./shaders/native_text.wgsl";
-import { type Arr } from "./protocol";
-import { defaultSettings, F, fillFrame, type Overlay, packColor, rulers, type SceneObject, sceneLabels, type StyleName } from "./frame";
-import { Camera, type Vec3 } from "./math";
-import { BoxGeo, type Geo, PointsGeoImpl, RigidGeo } from "./geometry";
-import { type ElementRef, GROUND_ID, type IdPixel, PickMode } from "./selection";
-import { formatLength, GLYPH_FLOATS, type FontInfo, type Label, loadFont, TextLayout } from "./text";
-import { buildEnvironment, type GpuEnvironment, makeEnvironment, makeMatcap } from "./environment";
+import { F, fillFrame, type StyleName } from "./frame";
+import { type RigidGeo } from "./geometry";
+import { type BoxObject, type RigidObject, SceneRenderer } from "./scene";
+import { type IdPixel } from "./selection";
+import { type FontInfo, GLYPH_FLOATS, loadFont, TextLayout } from "./text";
+import { makeEnvironment, makeMatcap } from "./environment";
+import { buildEnvironment, type GpuEnvironment } from "./prefilter";
 
 const SAMPLES = 4;
 const SHADOW_SIZE = 2048;
@@ -52,73 +48,20 @@ const SOURCES: Record<StyleName, [string, string]> = {
   pbr: [rigidPbr, dynPbr], technical: [rigidTechnical, dynTechnical],
 };
 
-// Per-object display (Structure::visible / opacity / sliced, QuantityStructure::metallic / roughness).
-export interface ObjectDisplay { visible: boolean; opacity: number; sliced: boolean; metallic: number; roughness: number }
-const defaultDisplay = (): ObjectDisplay => ({ visible: true, opacity: 1, sliced: true, metallic: 0, roughness: 0.45 });
-
-// Selection flags of one object (Renderer::sync's MeshSelection).
-interface ObjectSelection { faces: number[]; segments: number[]; activeFace: number; activeSegment: number }
-
-interface RigidGpu {
-  kind: "rigid";
-  id: number;
-  geo: RigidGeo;
-  buffers: GPUBuffer[];
-  params: GPUBuffer;
-  poses: GPUBuffer;
-  segments: GPUBuffer;
-  faceInfo: GPUBuffer;
-  bind: GPUBindGroup;
-  poseScratch: Float32Array;
-  poseVersion: number;
-  baseColors: Uint32Array; // packed, as sent
-  flagsKey: string;
+// Buffers and bind group of an object. Boxes: made for `capacity` boxes.
+interface RigidGpu { params: GPUBuffer; poses: GPUBuffer; segments: GPUBuffer; faces: GPUBuffer; buffers: GPUBuffer[]; bind: GPUBindGroup }
+interface BoxesGpu {
+  params: GPUBuffer; segments: GPUBuffer; bind: GPUBindGroup | null; capacity: number;
+  pos?: GPUBuffer; colors?: GPUBuffer; tris?: GPUBuffer; faces?: GPUBuffer;
 }
-
-interface DynGpu {
-  kind: "dyn";
-  id: number;
-  obj: SceneObject;
-  geo: BoxGeo; // what is drawn (boxes, or a box per point)
-  points: PointsGeoImpl | null; // what is picked for a point cloud
-  params: GPUBuffer;
-  segments: GPUBuffer;
-  bind: GPUBindGroup | null;
-  pos?: GPUBuffer;
-  color?: GPUBuffer;
-  tris?: GPUBuffer;
-  faceInfo?: GPUBuffer;
-  faces: number;
-  capacity: number; // boxes
-  flagsKey: string;
-  version: number;
-}
-
-interface LabelSet {
-  kind: "labels";
-  obj: SceneObject;
-  values: Float32Array | null;
-}
-
-type Gpu = RigidGpu | DynGpu | LabelSet;
-type Geometry = RigidGpu | DynGpu;
+type Geometry = RigidObject<RigidGpu> | BoxObject<BoxesGpu>;
 
 const PARAMS_SIZE = 32; // Params in rigid.wgsl / dynamic.wgsl
 
-export class Renderer {
-  camera = new Camera();
-  settings = defaultSettings();
-  // Per scene object, by name (kept across scenes, like a viewer's settings).
-  display = new Map<string, ObjectDisplay>();
-  // The scene's display defaults per object (attrs.display: visible,
-  // opacity), what a new or reset ObjectDisplay starts from.
-  private displayDefaults = new Map<string, Partial<ObjectDisplay>>();
-  overlay: Overlay = { lines: [], labels: [] };
+export class Renderer extends SceneRenderer<RigidGpu, BoxesGpu> {
+  readonly backend = "WebGPU";
   private frame = new Float32Array(F.size);
   private frameBuf: GPUBuffer;
-  private objects: Map<string, Gpu> = new Map();
-  private nextId = 1;
-  private size: [number, number] = [0, 0];
   private layouts: Record<string, GPUBindGroupLayout> = {};
   private pipes: Record<string, GPURenderPipeline> = {};
   private builtStyle: StyleName | null = null;
@@ -132,25 +75,20 @@ export class Renderer {
   private matcapBuilt = -1;
   private env: GpuEnvironment | null = null;
   private envBuilt = -1;
-  private text: TextLayout;
   private glyphBuf!: GPUBuffer;
   private glyphCap = 0;
   private glyphGroup!: GPUBindGroup;
   private lineBuf!: GPUBuffer;
   private lineCap = 0;
   private lineGroup!: GPUBindGroup;
-  private isolated = -1;
-  private selection = new Map<number, ObjectSelection>();
-  private selectionVersion = 0;
-  private hiddenVersion = 0;
-
   private constructor(
     private device: GPUDevice,
     private context: GPUCanvasContext,
     format: GPUTextureFormat,
-    private canvas: HTMLCanvasElement,
+    canvas: HTMLCanvasElement,
     font: { info: FontInfo; image: ImageBitmap },
   ) {
+    super(canvas);
     const dev = device;
     this.frameBuf = dev.createBuffer({ size: F.size * 4, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
 
@@ -170,7 +108,7 @@ export class Renderer {
       frame: L([ubo(0)]),
       scene: L([ubo(0), smp(1), tex(2), tex(3), tex(4), tex(5, "depth"), smp(6, "comparison"), tex(7), smp(8)]),
       rigid: L([ubo(0), vro(1), vro(2), vro(3), vro(4), vro(5), vro(6), vro(7)]),
-      dyn: L([ubo(0), vro(1), vro(2), vro(3), vro(4), vro(5)]),
+      boxes: L([ubo(0), vro(1), vro(2), vro(3), vro(4), vro(5)]),
       ssao: L([ubo(0), tex(1, "depth"), tex(2, "unfilterable-float")]),
       blur: L([ubo(0), tex(1, "depth"), tex(3, "unfilterable-float")]),
       composite: L([ubo(0), tex(1, "unfilterable-float"), tex(2, "uint"), tex(3, "depth"),
@@ -202,7 +140,7 @@ export class Renderer {
     });
     dev.queue.copyExternalImageToTexture({ source: font.image }, { texture: fontTex }, [font.info.width, font.info.height]);
     this.fontView = fontTex.createView();
-    this.text = new TextLayout(font.info);
+    this.layout = new TextLayout(font.info);
     this.glyphBuf = this.storageBuffer("glyph", 256);
     this.lineBuf = this.storageBuffer("line", 16);
 
@@ -268,7 +206,7 @@ export class Renderer {
       { format: HDR, blend: { color: { srcFactor: "one", dstFactor: "one" }, alpha: { srcFactor: "one", dstFactor: "one" } } },
       { format: "r16float", blend: { color: { srcFactor: "zero", dstFactor: "one-minus-src" }, alpha: { srcFactor: "zero", dstFactor: "one-minus-src" } } },
     ];
-    for (const [name, src, objLayout] of [["rigid", rigidSrc, this.layouts.rigid], ["dyn", dynSrc, this.layouts.dyn]] as const) {
+    for (const [name, src, objLayout] of [["rigid", rigidSrc, this.layouts.rigid], ["boxes", dynSrc, this.layouts.boxes]] as const) {
       const m = dev.createShaderModule({ code: src });
       const vertex = { module: m, entryPoint: "vs_main" };
       const layout = this.pipelineLayout(this.layouts.scene, objLayout);
@@ -308,9 +246,9 @@ export class Renderer {
         "in the browser (Firefox: dom.securecontext.allowlist in about:config; Chrome: " +
         "chrome://flags/#unsafely-treat-insecure-origin-as-secure).");
     }
-    if (!navigator.gpu) throw new Error("WebGPU is not available in this browser");
+    if (!navigator.gpu) throw new Error("this browser has no WebGPU.");
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
-    if (!adapter) throw new Error("no WebGPU adapter (is hardware acceleration on?)");
+    if (!adapter) throw new Error("no WebGPU adapter (is hardware acceleration on?).");
     // Optional: prepass depth + stencil at 32-bit float (else depth24plus-stencil8).
     const requiredFeatures: GPUFeatureName[] = adapter.features.has("depth32float-stencil8") ? ["depth32float-stencil8"] : [];
     const device = await adapter.requestDevice({ requiredFeatures });
@@ -348,298 +286,68 @@ export class Renderer {
 
   // -- scene --------------------------------------------------------------
 
-  clear() {
-    for (const o of this.objects.values()) destroy(o);
-    this.objects.clear();
-    this.nextId = 1;
-  }
-
-  // Names of the drawn (display-able) objects, in scene order.
-  objectNames(): { name: string; kind: string }[] {
-    return [...this.objects].filter(([, o]) => o.kind !== "labels").map(([name, o]) => ({ name, kind: o.kind }));
-  }
-
-  // Pickable geometry, in scene order (ids as in the prepass).
-  geometries(): Geo[] {
-    const out: Geo[] = [];
-    for (const o of this.objects.values())
-      if (o.kind === "rigid") out.push(o.geo);
-      else if (o.kind === "dyn") out.push(o.points ?? o.geo);
-    return out;
-  }
-
-  displayOf(name: string): ObjectDisplay {
-    let d = this.display.get(name);
-    if (!d) this.display.set(name, (d = { ...defaultDisplay(), ...this.displayDefaults.get(name) }));
-    return d;
-  }
-
-  setScene(objects: SceneObject[]) {
-    this.clear();
-    this.isolated = -1;
-    this.selection.clear();
-    for (const o of objects) {
-      if (o.attrs?.display) this.displayDefaults.set(o.name, o.attrs.display);
-      else this.displayDefaults.delete(o.name);
-      if (o.kind === "rigid_mesh") this.objects.set(o.name, this.makeRigid(o));
-      else if (o.kind === "boxes" || o.kind === "points") {
-        const id = this.nextId++;
-        const params = this.device.createBuffer({ size: PARAMS_SIZE, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-        const d: DynGpu = {
-          kind: "dyn", id, obj: o, params, geo: new BoxGeo(o.name, id),
-          points: o.kind === "points" ? new PointsGeoImpl(o.name, id) : null,
-          segments: this.device.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST }),
-          bind: null, faces: 0, capacity: 0, flagsKey: "", version: 0,
-        };
-        this.objects.set(o.name, d);
-        this.rebuildDyn(d);
-      } else if (o.kind === "labels") {
-        const v = o.arrays.values?.data;
-        this.objects.set(o.name, { kind: "labels", obj: o, values: v ? Float32Array.from(v) : null });
-      }
-    }
-  }
-
-  // The rigid mesh's segment layout: instances (envs) and bodies each.
-  rigidInfo(): { name: string; id: number; instances: number; bodies: number; offsets: Float32Array; geo: RigidGeo } | null {
-    for (const [name, o] of this.objects)
-      if (o.kind === "rigid")
-        return { name, id: o.id, instances: o.geo.instances, bodies: o.geo.B, offsets: o.geo.offsets, geo: o.geo };
-    return null;
-  }
-
-  private makeRigid(o: SceneObject): RigidGpu {
-    const dev = this.device;
-    const id = this.nextId++;
-    const geo = new RigidGeo(o.name, id, o);
-    const segs = geo.numSegments;
-    const poses = dev.createBuffer({ size: Math.max(32, segs * 32), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-    const scratch = new Float32Array(segs * 8);
-    for (let s = 0; s < segs; s++) scratch[s * 8 + 7] = 1; // identity rotations
-    dev.queue.writeBuffer(poses, 0, scratch);
-    const segments = dev.createBuffer({ size: Math.max(16, segs * 8), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-    const faceInfo = dev.createBuffer({ size: Math.max(16, geo.numFaces * 4), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-    const offBuf = this.buffer(geo.offsets);
-    const local = this.buffer(geo.local);
-    const vb = this.buffer(geo.vertexBody);
-    const tris = this.buffer(geo.tris);
-    const params = dev.createBuffer({ size: PARAMS_SIZE, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    const bind = dev.createBindGroup({
-      layout: this.layouts.rigid,
-      entries: [params, poses, segments, offBuf, local, vb, tris, faceInfo]
-        .map((buffer, binding) => ({ binding, resource: { buffer } })),
-    });
-    const baseColors = new Uint32Array(segs);
-    const c = o.arrays.segment_colors.data;
-    for (let s = 0; s < segs; s++) baseColors[s] = packColor(c[3 * s], c[3 * s + 1], c[3 * s + 2]);
-    const g: RigidGpu = {
-      kind: "rigid", id, geo, buffers: [params, poses, segments, faceInfo, offBuf, local, vb, tris], params,
-      poses, segments, faceInfo, bind, poseScratch: scratch, poseVersion: 0, baseColors, flagsKey: "",
-    };
-    if (o.arrays.poses) this.setPoses(g, o.arrays.poses);
-    return g;
-  }
-
-  // Env shown alone (-1: all).
-  setIsolated(env: number) {
-    if (env === this.isolated) return;
-    this.isolated = env;
-    for (const o of this.objects.values()) {
-      if (o.kind === "rigid") o.geo.isolated = env;
-      else if (o.kind === "dyn") this.rebuildDyn(o);
-    }
-  }
-
-  get isolatedEnv() {
-    return this.isolated;
-  }
-
-  // Selected / active faces and bodies per object for the shaders (vertices
-  // and edges are drawn as overlays).
-  setSelection(mode: PickMode, items: readonly ElementRef[], active: ElementRef | null) {
-    this.selection.clear();
-    const of = (id: number) => {
-      let s = this.selection.get(id);
-      if (!s) this.selection.set(id, (s = { faces: [], segments: [], activeFace: -1, activeSegment: -1 }));
-      return s;
-    };
-    for (const e of items) {
-      if (mode === PickMode.Face) of(e.object).faces.push(e.index);
-      if (mode === PickMode.Body) of(e.object).segments.push(e.index);
-    }
-    if (active && mode === PickMode.Face) of(active.object).activeFace = active.index;
-    if (active && mode === PickMode.Body) of(active.object).activeSegment = active.index;
-    this.selectionVersion++;
-  }
-
-  // Bodies hidden by the user (H) changed.
-  hiddenChanged() {
-    this.hiddenVersion++;
-  }
-
-  // Segment flags and per-face info of a rigid mesh (Renderer::sync).
-  private writeRigidFlags(g: RigidGpu) {
-    const geo = g.geo, angle = Math.max(this.settings.flatEdgeAngle, 0);
-    const key = `${this.selectionVersion}/${this.hiddenVersion}/${this.isolated}/${angle}`;
-    if (key === g.flagsKey) return;
-    g.flagsKey = key;
-    const sel = this.selection.get(g.id);
+  protected newRigid(geo: RigidGeo): RigidGpu {
+    const mk = (bytes: number, usage = GPUBufferUsage.STORAGE) =>
+      this.device.createBuffer({ size: Math.max(16, bytes), usage: usage | GPUBufferUsage.COPY_DST });
     const S = geo.numSegments;
-    const segs = new Uint32Array(2 * S);
-    for (let s = 0; s < S; s++) {
-      segs[2 * s] = g.baseColors[s];
-      segs[2 * s + 1] = geo.segmentVisible(s) ? 0 : 1;
-    }
-    for (const s of sel?.segments ?? []) if (s < S) segs[2 * s + 1] |= 2;
-    if (sel && sel.activeSegment >= 0 && sel.activeSegment < S) segs[2 * sel.activeSegment + 1] |= 4;
-    this.device.queue.writeBuffer(g.segments, 0, segs);
-    const flat = geo.flatMask(angle), T = geo.T;
-    const info = new Uint32Array(geo.numFaces);
-    for (let k = 0; k < geo.instances; k++)
-      for (let t = 0; t < T; t++) info[k * T + t] = flat[t] << 2;
-    for (const f of sel?.faces ?? []) if (f < info.length) info[f] |= 1;
-    if (sel && sel.activeFace >= 0 && sel.activeFace < info.length) info[sel.activeFace] |= 2;
-    this.device.queue.writeBuffer(g.faceInfo, 0, info);
+    const params = mk(PARAMS_SIZE, GPUBufferUsage.UNIFORM), poses = mk(32 * Math.max(S, 1)), segments = mk(8 * S), faces = mk(4 * geo.numFaces);
+    const buffers = [params, poses, segments, this.buffer(geo.offsets), this.buffer(geo.local), this.buffer(geo.vertexBody),
+      this.buffer(geo.tris), faces];
+    const bind = this.group("rigid", buffers.map((buffer, i) => [i, { buffer }]));
+    return { params, poses, segments, faces, buffers, bind };
   }
 
-  private setPoses(g: RigidGpu, p: Arr) {
-    const n = g.geo.numSegments;
-    const s = g.poseScratch;
-    for (let i = 0; i < n; i++) {
-      for (let k = 0; k < 3; k++) s[8 * i + k] = p.data[7 * i + k];
-      for (let k = 0; k < 4; k++) s[8 * i + 4 + k] = p.data[7 * i + 3 + k];
-    }
-    this.device.queue.writeBuffer(g.poses, 0, s);
-    g.geo.poses = Float32Array.from(p.data as ArrayLike<number>);
-    g.poseVersion++;
+  protected newBoxes(): BoxesGpu {
+    return {
+      params: this.device.createBuffer({ size: PARAMS_SIZE, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }),
+      segments: this.device.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST }),
+      bind: null, capacity: 0,
+    };
   }
 
-  // Dynamic state of one frame: {object: {field: array}}.
-  applyFrame(objects: Record<string, Record<string, Arr>>) {
-    for (const [name, fields] of Object.entries(objects)) {
-      const g = this.objects.get(name);
-      if (!g) continue;
-      if (g.kind === "rigid") {
-        if (fields.poses) this.setPoses(g, fields.poses);
-        if (fields.segment_colors) {
-          const c = fields.segment_colors.data;
-          for (let s = 0; s < g.baseColors.length; s++) g.baseColors[s] = packColor(c[3 * s], c[3 * s + 1], c[3 * s + 2]);
-          g.flagsKey = "";
-        }
-      } else if (g.kind === "labels") {
-        if (fields.values) g.values = Float32Array.from(fields.values.data as ArrayLike<number>);
-      } else {
-        Object.assign(g.obj.arrays, fields);
-        this.rebuildDyn(g);
-      }
-    }
+  protected uploadPoses(o: RigidObject<RigidGpu>) {
+    this.device.queue.writeBuffer(o.gpu.poses, 0, o.poseData as Float32Array<ArrayBuffer>);
   }
 
-  // Env (display grid cell) a world point belongs to: the nearest instance offset.
-  envOf(x: number, y: number): number {
-    const r = this.rigidInfo();
-    if (!r) return -1;
-    let best = -1, bd = Infinity;
-    for (let k = 0; k < r.instances; k++) {
-      const d = (x - r.offsets[4 * k]) ** 2 + (y - r.offsets[4 * k + 1]) ** 2;
-      if (d < bd) { bd = d; best = k; }
-    }
-    return best;
-  }
-
-  // Boxes (or a box per point) of a dynamic object; boxes of envs not shown
-  // stay (numbering as native) but are flagged hidden.
-  private rebuildDyn(d: DynGpu) {
-    const o = d.obj;
-    let lo: ArrayLike<number>, hi: ArrayLike<number>, n: number;
-    if (o.kind === "boxes") {
-      lo = o.arrays.lo.data; hi = o.arrays.hi.data; n = lo.length / 3;
-    } else {
-      const p = o.arrays.points.data;
-      const r = o.arrays.radii?.data;
-      n = p.length / 3;
-      const l = new Float32Array(p.length), h = new Float32Array(p.length);
-      for (let i = 0; i < n; i++)
-        for (let k = 0; k < 3; k++) {
-          const rad = r ? r[i] : o.attrs.radius;
-          l[3 * i + k] = p[3 * i + k] - rad; h[3 * i + k] = p[3 * i + k] + rad;
-        }
-      lo = l; hi = h;
-      const pts = d.points!;
-      pts.points = Float32Array.from(p as ArrayLike<number>);
-      pts.radii = r ? Float32Array.from(r as ArrayLike<number>) : null;
-      pts.defaultRadius = o.attrs.radius;
-    }
-    const hidden = new Uint8Array(n);
-    if (this.isolated >= 0)
-      for (let b = 0; b < n; b++) {
-        const cx = 0.5 * (lo[3 * b] + hi[3 * b]), cy = 0.5 * (lo[3 * b + 1] + hi[3 * b + 1]);
-        hidden[b] = this.envOf(cx, cy) !== this.isolated ? 1 : 0;
-      }
-    d.geo.set(lo, hi, hidden);
-    if (d.points) d.points.hidden = hidden;
-    const col = new Uint32Array(n * 8);
-    const cols = o.arrays.colors?.data;
-    const base = o.attrs.color as number[];
-    for (let b = 0; b < n; b++)
-      col.fill(cols ? packColor(cols[3 * b], cols[3 * b + 1], cols[3 * b + 2]) : packColor(base[0], base[1], base[2]),
-        8 * b, 8 * b + 8);
-    const dev = this.device;
-    if (d.capacity < n || !d.pos) {
-      d.pos?.destroy(); d.color?.destroy(); d.tris?.destroy(); d.faceInfo?.destroy();
+  protected uploadBoxes(o: BoxObject<BoxesGpu>) {
+    const g = o.gpu, n = o.geo.boxes, dev = this.device;
+    if (g.capacity < n || !g.pos) {
+      for (const b of [g.pos, g.colors, g.tris, g.faces]) b?.destroy();
       const cap = Math.max(4, n);
       const mk = (bytes: number) => dev.createBuffer({ size: bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-      d.pos = mk(cap * 96);
-      d.color = mk(cap * 32);
-      d.tris = mk(cap * 144);
-      d.faceInfo = mk(cap * 48);
-      d.capacity = cap;
-      d.bind = dev.createBindGroup({
-        layout: this.layouts.dyn,
-        entries: [d.params, d.pos, d.color, d.tris, d.faceInfo, d.segments]
-          .map((buffer, binding) => ({ binding, resource: { buffer } })),
-      });
+      g.pos = mk(cap * 96);
+      g.colors = mk(cap * 32);
+      g.tris = mk(cap * 144);
+      g.faces = mk(cap * 48);
+      g.capacity = cap;
+      g.bind = this.group("boxes", [g.params, g.pos, g.colors, g.tris, g.faces, g.segments].map((buffer, i) => [i, { buffer }]));
     }
-    if (n) {
-      dev.queue.writeBuffer(d.pos!, 0, d.geo.pos);
-      dev.queue.writeBuffer(d.color!, 0, col);
-      dev.queue.writeBuffer(d.tris!, 0, d.geo.tris);
-    }
-    d.faces = 12 * n;
-    d.version++;
+    if (!n) return;
+    const colors = new Uint32Array(8 * n); // per vertex
+    for (let b = 0; b < n; b++) colors.fill(o.colors[b], 8 * b, 8 * b + 8);
+    dev.queue.writeBuffer(g.pos!, 0, o.geo.pos);
+    dev.queue.writeBuffer(g.colors!, 0, colors);
+    dev.queue.writeBuffer(g.tris!, 0, o.geo.tris);
   }
 
-  // Face info (flat edges, selection, hidden boxes) and the segment flags of
-  // a dynamic object.
-  private writeDynFlags(d: DynGpu) {
-    const angle = Math.max(this.settings.flatEdgeAngle, 0);
-    const key = `${this.selectionVersion}/${this.hiddenVersion}/${d.version}/${angle}`;
-    if (key === d.flagsKey || !d.faceInfo) return;
-    d.flagsKey = key;
-    const sel = this.selection.get(d.id);
-    const nf = d.faces;
-    const info = new Uint32Array(Math.max(nf, 1));
-    const flat = d.points ? null : d.geo.flatMask(angle);
-    for (let f = 0; f < nf; f++) info[f] = (flat ? flat[f] << 2 : 0) | (d.geo.hidden[Math.floor(f / 12)] ? 32 : 0);
-    if (!d.points) {
-      for (const f of sel?.faces ?? []) if (f < nf) info[f] |= 1;
-      if (sel && sel.activeFace >= 0 && sel.activeFace < nf) info[sel.activeFace] |= 2;
-    }
-    this.device.queue.writeBuffer(d.faceInfo, 0, info);
-    const segFlags = (d.geo.userHidden ? 1 : 0) | (sel?.segments.includes(0) ? 2 : 0) | (sel?.activeSegment === 0 ? 4 : 0);
-    this.device.queue.writeBuffer(d.segments, 0, new Uint32Array([0, segFlags, 0, 0]));
+  protected uploadSegments(o: Geometry, segments: Uint32Array) {
+    this.device.queue.writeBuffer(o.gpu.segments, 0, segments as Uint32Array<ArrayBuffer>);
+  }
+
+  protected uploadFaces(o: Geometry, faces: Uint32Array) {
+    if (faces.length) this.device.queue.writeBuffer(o.gpu.faces!, 0, faces as Uint32Array<ArrayBuffer>);
+  }
+
+  protected free(o: Geometry) {
+    const g = o.gpu;
+    for (const b of "buffers" in g ? g.buffers : [g.params, g.segments, g.pos, g.colors, g.tris, g.faces]) b?.destroy();
   }
 
   // -- targets and style resources ------------------------------------------
 
   private ensureTargets() {
-    const dpr = window.devicePixelRatio || 1;
-    const w = Math.max(1, Math.floor(this.canvas.clientWidth * dpr));
-    const h = Math.max(1, Math.floor(this.canvas.clientHeight * dpr));
-    if (w === this.size[0] && h === this.size[1] && this.t.resolved) return;
-    this.canvas.width = w;
-    this.canvas.height = h;
-    this.size = [w, h];
+    if (!this.resize() && this.t.resolved) return;
+    const [w, h] = this.size;
     for (const k of Object.keys(this.t)) if (k !== "shadow") this.t[k].destroy();
     const RA = GPUTextureUsage.RENDER_ATTACHMENT, TB = GPUTextureUsage.TEXTURE_BINDING;
     const make = (name: string, format: GPUTextureFormat, usage: number, sampleCount = 1) =>
@@ -701,52 +409,6 @@ export class Renderer {
 
   // -- frame uniforms -----------------------------------------------------
 
-  // Exact world bounds of a rigid mesh's shown bodies (its vertices, posed),
-  // cached until its poses or the shown bodies change.
-  private rigidBounds = new WeakMap<RigidGpu, { key: string; lo: Vec3; hi: Vec3 }>();
-
-  private boundsOf(o: RigidGpu): { lo: Vec3; hi: Vec3 } | null {
-    const geo = o.geo;
-    if (!geo.poses) return null;
-    const key = `${o.poseVersion}/${this.isolated}/${this.hiddenVersion}`;
-    const c = this.rigidBounds.get(o);
-    if (c?.key === key) return c;
-    const b = geo.bounds();
-    if (!b) return null;
-    const out = { key, lo: b[0], hi: b[1] };
-    this.rigidBounds.set(o, out);
-    return out;
-  }
-
-  // World bounds of everything drawn (Scene::bounds).
-  bounds(): [Vec3, Vec3] | null {
-    const lo: Vec3 = [Infinity, Infinity, Infinity], hi: Vec3 = [-Infinity, -Infinity, -Infinity];
-    const add = (p: ArrayLike<number>, i = 0) => {
-      for (let k = 0; k < 3; k++) {
-        lo[k] = Math.min(lo[k], p[i + k]);
-        hi[k] = Math.max(hi[k], p[i + k]);
-      }
-    };
-    for (const [name, o] of this.objects) {
-      if (o.kind !== "labels" && !this.shown(name)) continue;
-      if (o.kind === "rigid") {
-        const b = this.boundsOf(o);
-        if (b) {
-          add(b.lo);
-          add(b.hi);
-        }
-      } else if (o.kind === "dyn") {
-        const g = o.geo;
-        if (!g.userHidden) for (let v = 0; v < g.numVertices; v++) if (!g.hidden[Math.floor(v / 8)]) add(g.pos, 3 * v);
-      }
-    }
-    return Number.isFinite(lo[0]) ? [lo, hi] : null;
-  }
-
-  private get wireMode() {
-    return this.settings.shading === "wireframe";
-  }
-
   private writeFrame() {
     fillFrame(this.frame, {
       camera: this.camera, settings: this.settings, size: this.size, bounds: this.bounds(), env: this.env,
@@ -754,97 +416,19 @@ export class Renderer {
     this.device.queue.writeBuffer(this.frameBuf, 0, this.frame);
   }
 
-  // Per-object uniforms (flags: cut by the slice plane; material) and the
-  // selection / hidden flags.
+  // Per-object uniforms (flags: cut by the slice plane; material).
   private writeObjectParams() {
     const cut = this.settings.slice.enabled;
-    for (const [name, o] of this.objects) {
+    for (const o of this.objects.values()) {
       if (o.kind === "labels") continue;
-      const d = this.displayOf(name);
+      const d = this.displayOf(o.name);
       const flags = cut && d.sliced ? 2 : 0;
       const data = new ArrayBuffer(PARAMS_SIZE);
       const u = new Uint32Array(data), fl = new Float32Array(data);
-      if (o.kind === "rigid") {
-        u.set([o.geo.B, o.id, flags, o.geo.T]);
-        this.writeRigidFlags(o);
-      } else {
-        u.set([o.id, flags, 0, 0]);
-        this.writeDynFlags(o);
-      }
+      u.set(o.kind === "rigid" ? [o.geo.B, o.id, flags, o.geo.T] : [o.id, flags, 0, 0]);
       fl.set([d.metallic, d.roughness, Math.min(Math.max(d.opacity, 0), 1), 0], 4);
-      this.device.queue.writeBuffer(o.params, 0, data);
+      this.device.queue.writeBuffer(o.gpu.params, 0, data);
     }
-  }
-
-  private transparent(name: string) {
-    return this.displayOf(name).opacity < 0.999;
-  }
-
-  // Shown at all (the object's Visible box in the Display panel).
-  shown(name: string) {
-    return this.displayOf(name).visible !== false;
-  }
-
-  // -- overlays -----------------------------------------------------------
-
-  // Canvas size in device pixels (the last frame's).
-  get viewport(): [number, number] {
-    return [this.size[0] || 1, this.size[1] || 1];
-  }
-
-  private view() {
-    const cam = this.camera;
-    return {
-      eye: cam.eye(), forward: cam.forward(), near: cam.nearPlane(), fovy: cam.fovy, height: this.size[1],
-      ortho: cam.ortho, viewHeight: cam.viewHeight(),
-    };
-  }
-
-  // Slice plane outline across the scene bounds, and its "x = ..." label
-  // (Viewer::build_overlays): line items (OverlayLine) and a label.
-  private sliceOverlay(): { lines: number[]; label: Label | null } {
-    const sl = this.settings.slice;
-    const b = sl.enabled && sl.show ? this.bounds() : null;
-    if (!b) return { lines: [], label: null };
-    const [lo, hi] = b;
-    const a = sl.axis, u = (a + 1) % 3, v = (a + 2) % 3;
-    for (let k = 0; k < 3; k++) {
-      const pad = 0.05 * (hi[k] - lo[k]) + 0.01;
-      lo[k] -= pad;
-      hi[k] += pad;
-    }
-    const p: Vec3[] = [0, 1, 2, 3].map((k) => {
-      const q: Vec3 = [0, 0, 0];
-      q[a] = sl.offset;
-      q[u] = k === 1 || k === 2 ? hi[u] : lo[u];
-      q[v] = k >= 2 ? hi[v] : lo[v];
-      return q;
-    });
-    const color = [0.4, 0.82, 1.0, 0.9];
-    const lines: number[] = [];
-    for (let k = 0; k < 4; k++) {
-      const q = p[(k + 1) % 4];
-      lines.push(...p[k], 1.5, ...q, 0.3, ...color, 0, 0, 0, 0);
-    }
-    const label: Label = {
-      text: `${"xyz"[a]} = ${formatLength(sl.offset, 0.001)}`, anchor: p[2], color, align: [0, 0],
-      offset: [6, -16], worldHeight: 0, sizePx: 12, halo: [0.05, 0.05, 0.06, 0.75], hiddenAlpha: 0.5,
-    };
-    return { lines, label };
-  }
-
-  private glyphs(extra: Label[]): number[] {
-    const labels: Label[] = [];
-    for (const o of this.objects.values()) {
-      if (o.kind !== "labels") continue;
-      for (const l of sceneLabels(o.obj, o.values))
-        if (this.isolated < 0 || this.envOf(l.anchor[0], l.anchor[1]) === this.isolated) labels.push(l);
-    }
-    if (this.settings.grid) labels.push(...rulers(this.camera, this.size, this.settings.theme === "dark"));
-    labels.push(...extra);
-    const out: number[] = [];
-    this.text.layout(labels, this.view(), out);
-    return out;
   }
 
   // -- drawing ------------------------------------------------------------
@@ -853,22 +437,13 @@ export class Renderer {
     // In wireframe shading every mesh is drawn (and pickable) as wires.
     const all = which === "Wire" || (which === "Pre" && this.wireMode);
     const wantSeeThrough = which === "Transparent";
-    for (const [name, g] of this.objects) {
-      if (g.kind === "labels" || !this.shown(name)) continue;
-      if (!all && this.transparent(name) !== wantSeeThrough) continue;
-      this.drawOne(pass, g, which);
-    }
-  }
-
-  private drawOne(pass: GPURenderPassEncoder, g: Geometry, which: string) {
-    if (g.kind === "rigid") {
-      pass.setPipeline(this.pipes[`rigid${which}`]);
-      pass.setBindGroup(1, g.bind);
-      pass.draw(3 * g.geo.T, g.geo.instances);
-    } else if (g.faces > 0 && g.bind) {
-      pass.setPipeline(this.pipes[`dyn${which}`]);
-      pass.setBindGroup(1, g.bind);
-      pass.draw(3 * g.faces);
+    for (const o of this.objects.values()) {
+      if (o.kind === "labels" || !this.shown(o.name)) continue;
+      if ((!all && this.transparent(o.name) !== wantSeeThrough) || !o.gpu.bind || !o.geo.numFaces) continue;
+      pass.setPipeline(this.pipes[`${o.kind}${which}`]);
+      pass.setBindGroup(1, o.gpu.bind);
+      if (o.kind === "rigid") pass.draw(3 * o.geo.T, o.geo.instances);
+      else pass.draw(3 * o.geo.numFaces);
     }
   }
 
@@ -877,18 +452,16 @@ export class Renderer {
     this.ensureStyle();
     this.writeFrame();
     this.writeObjectParams();
+    this.syncFlags();
     const S = this.settings;
     const wire = this.wireMode;
-    const slice = this.sliceOverlay();
-    const glyphs = this.glyphs([...(slice.label ? [slice.label] : []), ...this.overlay.labels]);
-    const nGlyphs = glyphs.length / GLYPH_FLOATS;
+    const { lines, glyphs } = this.overlays();
+    const nGlyphs = glyphs.length / GLYPH_FLOATS, nLines = lines.length / 16;
     if (nGlyphs > this.glyphCap) this.glyphBuf = this.storageBuffer("glyph", Math.max(nGlyphs, 2 * this.glyphCap));
-    if (nGlyphs) this.device.queue.writeBuffer(this.glyphBuf, 0, new Float32Array(glyphs));
-    const lineItems = [...slice.lines, ...this.overlay.lines];
-    const nLines = lineItems.length / 16;
+    if (nGlyphs) this.device.queue.writeBuffer(this.glyphBuf, 0, glyphs as Float32Array<ArrayBuffer>);
     if (nLines > this.lineCap) this.lineBuf = this.storageBuffer("line", Math.max(nLines, 2 * this.lineCap));
-    if (nLines) this.device.queue.writeBuffer(this.lineBuf, 0, new Float32Array(lineItems));
-    const seeThrough = !wire && [...this.objects].some(([n, o]) => o.kind !== "labels" && this.shown(n) && this.transparent(n));
+    if (nLines) this.device.queue.writeBuffer(this.lineBuf, 0, lines as Float32Array<ArrayBuffer>);
+    const seeThrough = !wire && [...this.objects.values()].some((o) => o.kind !== "labels" && this.shown(o.name) && this.transparent(o.name));
     const ground = S.grid || S.groundShadow;
 
     const dev = this.device;
@@ -995,8 +568,6 @@ export class Renderer {
     dev.queue.submit([enc.finish()]);
   }
 
-  // Prepass id pixels of the last frame in a rectangle (device pixels,
-  // clipped to the canvas), row-major; pixels outside are empty.
   async readIds(x0: number, y0: number, w: number, h: number): Promise<IdPixel[]> {
     const out: IdPixel[] = Array.from({ length: w * h }, () => ({ object: 0, element: 0, segment: 0, flags: 0 }));
     const [W, H] = this.size;
@@ -1020,23 +591,8 @@ export class Renderer {
     buf.destroy();
     return out;
   }
-
-  // Geometry by prepass object id (GROUND_ID: none).
-  geoById(id: number): Geo | undefined {
-    if (id === 0 || id === GROUND_ID) return undefined;
-    for (const o of this.objects.values())
-      if (o.kind !== "labels" && o.id === id) return o.kind === "rigid" ? o.geo : (o.points ?? o.geo);
-    return undefined;
-  }
 }
 
 function align4(n: number) {
   return (n + 3) & ~3;
-}
-
-function destroy(o: Gpu) {
-  if (o.kind === "rigid") for (const b of o.buffers) b.destroy();
-  else if (o.kind === "dyn") {
-    o.pos?.destroy(); o.color?.destroy(); o.tris?.destroy(); o.faceInfo?.destroy(); o.params.destroy(); o.segments.destroy();
-  }
 }

@@ -2,6 +2,8 @@
 // sample, and the inputs of a style (styles/*.glsl).
 uniform sampler2DShadow shadow_map;
 uniform sampler2D ao_tex;
+uniform sampler2D matcap_tex;  // MatCap style
+uniform sampler2D env_tex;     // equirect; mip k = blurrier (rougher)
 
 struct Surface {
   vec3 albedo;
@@ -30,4 +32,24 @@ float sample_shadow(vec3 p, vec3 n) {
     for (int x = -1; x <= 1; x++)
       lit += textureLod(shadow_map, vec3(uv + vec2(x, y) * texel, lp.z - 0.0015), 0.0);
   return mix(1.0, lit / 9.0, frame.sun_dir.w);
+}
+
+// Equirectangular lookup in a z-up world, rotated by frame.env.x.
+vec2 env_uv(vec3 d) {
+  float phi = atan(d.y, d.x) + frame.env.x;
+  float theta = acos(clamp(d.z, -1.0, 1.0));
+  return vec2(phi / (2.0 * PI) + 0.5, theta / PI);
+}
+
+// Diffuse light arriving from the whole environment around normal n.
+vec3 env_irradiance(vec3 n) {
+  float c = cos(frame.env.x);
+  float s = sin(frame.env.x);
+  vec3 d = vec3(c * n.x - s * n.y, s * n.x + c * n.y, n.z);
+  vec3 r = frame.sh[0].rgb * 0.886227;
+  r += frame.sh[1].rgb * (1.023328 * d.y) + frame.sh[2].rgb * (1.023328 * d.z) + frame.sh[3].rgb * (1.023328 * d.x);
+  r += frame.sh[4].rgb * (0.858086 * d.x * d.y) + frame.sh[5].rgb * (0.858086 * d.y * d.z);
+  r += frame.sh[6].rgb * (0.247708 * (3.0 * d.z * d.z - 1.0));
+  r += frame.sh[7].rgb * (0.858086 * d.x * d.z) + frame.sh[8].rgb * (0.429043 * (d.x * d.x - d.y * d.y));
+  return max(r, vec3(0.0));
 }

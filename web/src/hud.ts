@@ -6,7 +6,7 @@
 import { type Interaction } from "./interaction";
 import { type Camera, type Vec3, type ViewPreset } from "./math";
 import { gridPlane } from "./frame";
-import { type Renderer } from "./renderer";
+import { type SceneRenderer } from "./scene";
 import { MeasureTool } from "./selection";
 import { formatLength, niceStep } from "./text";
 
@@ -93,7 +93,7 @@ export class Hud {
   private renders: number[] = []; // times (ms) of the frames rendered in the last second
   private last = "";
 
-  constructor(root: HTMLElement, hudEl: HTMLElement, barEl: HTMLElement, private renderer: Renderer,
+  constructor(root: HTMLElement, hudEl: HTMLElement, barEl: HTMLElement, private renderer: SceneRenderer,
     private ix: Interaction, private onChange: () => void) {
     this.text = hudEl;
     this.bar = barEl;

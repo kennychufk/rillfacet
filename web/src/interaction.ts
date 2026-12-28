@@ -21,7 +21,7 @@
 // projection in device pixels (the canvas's).
 import { type Geo, RigidGeo } from "./geometry";
 import { type Vec3 } from "./math";
-import { type Renderer } from "./renderer";
+import { type SceneRenderer } from "./scene";
 import {
   type Anchor, boxSelect, elementPosition, type ElementRef, type GeoLookup, type IdPixel, type Measurement,
   MeasureTool, pickedKind, pickElement, PickMode, refineHit, resolveAnchor, segmentBounds, Selection,
@@ -65,7 +65,7 @@ export class Interaction {
   private boxEl: HTMLElement;
   private sentSelection = 0;
 
-  constructor(private canvas: HTMLCanvasElement, private renderer: Renderer, boxEl: HTMLElement) {
+  constructor(private canvas: HTMLCanvasElement, private renderer: SceneRenderer, boxEl: HTMLElement) {
     this.boxEl = boxEl;
     this.scene = { find: (id) => renderer.geoById(id), all: () => renderer.geometries() };
     this.attach();

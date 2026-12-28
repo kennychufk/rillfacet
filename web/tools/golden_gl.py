@@ -1,13 +1,19 @@
 """Golden-image check of the WebGL2 renderer against the WebGPU one, its
-reference: frames of a saved record in the web client and in the embedded
-viewer (``<rillfacet-clip>``), same size and camera, in one Chromium window.
+reference: frames of a saved record drawn by both, same size and camera, in
+one Chromium window.
 
     PYTHONPATH=python python web/tools/golden_gl.py EVALS_DIR RECORD_ID OUT_DIR \\
-        [--ticks T ...] [--size 960 540] [--eye X Y Z --target X Y Z] \\
-        [--theme dark|light] [--client BUILT_CLIENT_DIR]
+        [--ticks T ...] [--display JSON ...] [--embed] [--size 960 540] \\
+        [--eye X Y Z --target X Y Z] [--client BUILT_CLIENT_DIR] [--reference DIR]
 
-Writes per tick webgpu_T.png, webgl_T.png and diff_T.png (|difference|, x4),
-and prints the mean and 99.9th-percentile difference (0-255) and the share of
+Compares the web client on both backends (``?renderer=webgl``), or with
+``--embed`` the embedded viewer (``<rillfacet-clip>``) with the client. Every
+tick is drawn with every ``--display`` (golden.py's options; the embed takes
+only ``{"theme": ...}``). ``--reference`` draws the WebGPU side with another
+client build and compares WebGPU with WebGPU, to check a refactoring.
+
+Writes per picture ref_N.png, new_N.png and diff_N.png (|difference|, x4), and
+prints the mean and 99.9th-percentile difference (0-255) and the share of
 pixels further than 16 apart. Edges differ a little: the two APIs place their
 MSAA samples differently.
 """
@@ -53,6 +59,32 @@ def run_jobs(jobs):
     return [json.loads(x)["value"] for x in r.stdout.splitlines()]
 
 
+def embed_page(directory, client, record, tick_seconds):
+    """A page with the record as a clip."""
+    from rillfacet.web.clip import write_clip
+    write_clip(directory / "a.rfclip", record, tick_seconds=tick_seconds)
+    (directory / "embed").symlink_to((client / "embed").resolve())
+    (directory / "index.html").write_text(
+        "<!doctype html><style>body{margin:0}rillfacet-clip{width:100vw;height:100vh;"
+        "aspect-ratio:auto;border-radius:0}</style>"
+        '<rillfacet-clip src="a.rfclip" theme="dark" paused></rillfacet-clip>'
+        '<script type="module" src="embed/rillfacet-embed.js"></script>')
+
+
+def embed_expr(seconds, theme):
+    # The label font is the last thing to arrive; the bar is not part of the picture.
+    return f"""(async () => {{
+      const e = document.querySelector("rillfacet-clip");
+      if (e.shadowRoot.querySelector(".failed")) return "failed: " + e.textContent;
+      if (!e.renderer.text) throw new Error("not ready");
+      e.setAttribute("theme", {json.dumps(theme)});
+      e.currentTime = {seconds};
+      e.shadowRoot.querySelector(".bar").style.display = "none";
+      for (let k = 0; k < 3; k++) await new Promise((r) => requestAnimationFrame(r));
+      return "ok";
+    }})()"""
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -60,15 +92,17 @@ def main():
     ap.add_argument("rid")
     ap.add_argument("out", type=pathlib.Path)
     ap.add_argument("--ticks", type=int, nargs="+", default=[0])
+    ap.add_argument("--display", type=json.loads, nargs="+", default=[{}])
+    ap.add_argument("--embed", action="store_true")
     ap.add_argument("--size", type=int, nargs=2, default=(960, 540))
     ap.add_argument("--eye", type=float, nargs=3)
     ap.add_argument("--target", type=float, nargs=3)
-    ap.add_argument("--theme", choices=("dark", "light"), default="dark")
     ap.add_argument("--client", type=pathlib.Path, help="default: the package's static/")
+    ap.add_argument("--reference", type=pathlib.Path)
+    ap.add_argument("--port", type=int, default=18990)
     args = ap.parse_args()
 
     from rillfacet.web import server
-    from rillfacet.web.clip import write_clip
     from rillfacet.web.record import read_record
     client = args.client or pathlib.Path(server.STATIC_DIR)
     meta, rec, _ = read_record(os.path.join(args.evals, args.rid))
@@ -76,60 +110,57 @@ def main():
     eye, target = args.eye or cam[0], args.target or cam[1]
     if eye is None or target is None:
         sys.exit("record has no camera: pass --eye and --target")
-    rec.snapshot["camera"] = [list(map(float, eye)), list(map(float, target))]
+    eye, target = [float(x) for x in eye], [float(x) for x in target]
+    rec.snapshot["camera"] = [eye, target]
     args.out.mkdir(parents=True, exist_ok=True)
-
     dt = float(meta.get("dt") or 1.0)
     if meta.get("clock", "physics_step") != "physics_step":
         dt *= float(meta.get("decimation") or 1)
-    w, h = args.size
+
+    shots = [(t, d) for d in args.display for t in args.ticks]
+    size = dict(width=args.size[0], height=args.size[1])
+
+    def viz(static):
+        return server.VizServer("127.0.0.1", args.port, evals=args.evals, verbose=False,
+                                static_dir=str(static))
+
+    def client_jobs(srv, backend, name):
+        return [dict(size, url=f"http://127.0.0.1:{srv.port}/?renderer={backend}",
+                     out=str(args.out / f"{name}_{i}.png"),
+                     expr=f"window.__golden({json.dumps(args.rid)}, {t}, {json.dumps(eye)}, "
+                          f"{json.dumps(target)}, {json.dumps(d)})")
+                for i, (t, d) in enumerate(shots)]
+
     with tempfile.TemporaryDirectory() as tmp:
         tmp = pathlib.Path(tmp)
-        write_clip(tmp / "a.rfclip", rec, tick_seconds=dt)
-        (tmp / "embed").symlink_to((client / "embed").resolve())
-        (tmp / "index.html").write_text(
-            "<!doctype html><style>body{margin:0}rillfacet-clip{width:100vw;height:100vh;"
-            "aspect-ratio:auto;border-radius:0}</style>"
-            f'<rillfacet-clip src="a.rfclip" theme="{args.theme}" paused></rillfacet-clip>'
-            '<script type="module" src="embed/rillfacet-embed.js"></script>')
-        gpu = server.VizServer("127.0.0.1", 18990, evals=args.evals, verbose=False,
-                               static_dir=str(client))
-        srv, port = serve(tmp)
-        jobs = []
-        for t in args.ticks:
-            jobs.append(dict(
-                url=f"http://127.0.0.1:{gpu.port}/", width=w, height=h,
-                out=str(args.out / f"webgpu_{t}.png"),
-                expr=f"window.__golden({json.dumps(args.rid)}, {t}, {json.dumps(list(eye))}, "
-                     f"{json.dumps(list(target))}, {{theme: {json.dumps(args.theme)}}})"))
-            jobs.append(dict(
-                url=f"http://127.0.0.1:{port}/", width=w, height=h,
-                out=str(args.out / f"webgl_{t}.png"),
-                # setFont is the last thing to arrive; the bar is not part of the picture.
-                expr=f"""(async () => {{
-                  const e = document.querySelector("rillfacet-clip");
-                  if (e.shadowRoot.querySelector(".failed")) return "failed: " + e.textContent;
-                  if (!e.renderer.text) throw new Error("not ready");
-                  e.currentTime = {t * dt};
-                  e.shadowRoot.querySelector(".bar").hidden = true;
-                  e.shadowRoot.querySelector(".bar").style.display = "none";
-                  for (let k = 0; k < 3; k++) await new Promise((r) => requestAnimationFrame(r));
-                  return "ok";
-                }})()"""))
+        servers = [viz(args.reference or client)]
+        jobs = client_jobs(servers[0], "webgpu", "ref")
+        if args.embed:
+            embed_page(tmp, client, rec, dt)
+            page, port = serve(tmp)
+            jobs += [dict(size, url=f"http://127.0.0.1:{port}/", out=str(args.out / f"new_{i}.png"),
+                          expr=embed_expr(t * dt, d.get("theme", "dark")))
+                     for i, (t, d) in enumerate(shots)]
+        else:
+            if args.reference:
+                servers.append(viz(client))
+            jobs += client_jobs(servers[-1], "webgpu" if args.reference else "webgl", "new")
         try:
             for j, v in zip(jobs, run_jobs(jobs)):
                 if v != "ok":
                     sys.exit(f"{j['url']}: {v}")
         finally:
-            srv.shutdown()
-            gpu.close()
-    for t in args.ticks:
-        a, b = (np.asarray(Image.open(args.out / f"{n}_{t}.png").convert("RGB"), np.int16)
-                for n in ("webgpu", "webgl"))
-        d = np.abs(a - b)
-        Image.fromarray(np.clip(4 * d, 0, 255).astype(np.uint8)).save(args.out / f"diff_{t}.png")
-        print(f"tick {t}: mean {d.mean():.3f}  p99.9 {np.percentile(d, 99.9):.0f}  "
-              f">16: {(d.max(-1) > 16).mean():.4%}")
+            for s in servers:
+                s.close()
+            if args.embed:
+                page.shutdown()
+    for i, (t, d) in enumerate(shots):
+        a, b = (np.asarray(Image.open(args.out / f"{n}_{i}.png").convert("RGB"), np.int16)
+                for n in ("ref", "new"))
+        e = np.abs(a - b)
+        Image.fromarray(np.clip(4 * e, 0, 255).astype(np.uint8)).save(args.out / f"diff_{i}.png")
+        print(f"{i:2d}  mean {e.mean():.3f}  p99.9 {np.percentile(e, 99.9):3.0f}  max {e.max():3d}  "
+              f">16: {(e.max(-1) > 16).mean():.4%}  tick {t} {json.dumps(d) if d else ''}")
 
 
 if __name__ == "__main__":

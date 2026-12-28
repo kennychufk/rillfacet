@@ -1,9 +1,7 @@
 // Lighting inputs of the MatCap and Environment PBR styles, ported from
 // src/rillfacet/environment.cpp: the procedural matcaps and environment maps
-// (same formulas), and the GPU environment (spherical-harmonic irradiance on
-// the CPU, a box-filtered mip chain, then the native env_prefilter.wgsl GGX
-// prefilter, unchanged).
-import prefilterSrc from "./shaders/native_env_prefilter.wgsl";
+// (same formulas), and what a renderer prefilters (prefilter.ts, gl/looks.ts):
+// spherical-harmonic irradiance and a box-filtered mip chain.
 import { type Vec3 } from "./math";
 
 export const MATCAPS = ["Clay", "Porcelain", "Chrome", "Toon"] as const;
@@ -150,8 +148,6 @@ export function makeEnvironment(preset: number, width = 1024): EnvironmentImage 
   return { width, height, rgb, sunDir };
 }
 
-export interface GpuEnvironment { view: GPUTextureView; texture: GPUTexture; mips: number; sh: Float32Array; sunDir: Vec3 }
-
 // float -> IEEE half bits (round toward zero, like environment.cpp's to_half).
 function toHalf(f: number): number {
   const b = new Float32Array([f]), u = new Uint32Array(b.buffer)[0];
@@ -168,9 +164,11 @@ function toHalf(f: number): number {
   return sign | (e << 10) | (mant >>> 13);
 }
 
-// EnvironmentMap::build: mip k holds the reflection for roughness
-// (k / (mips-1))^2; sh = 9 irradiance coefficients (pre-divided by pi).
-export function buildEnvironment(device: GPUDevice, img: EnvironmentImage): GpuEnvironment {
+// What the prefilter starts from: 9 irradiance coefficients (pre-divided by
+// pi; vec4 rgb, 0) and a box-filtered mip chain (RGBA half floats).
+export interface EnvironmentSource { width: number; height: number; sh: Float32Array; levels: Uint16Array<ArrayBuffer>[]; sunDir: Vec3 }
+
+export function environmentSource(img: EnvironmentImage): EnvironmentSource {
   const { width: w, height: h } = img;
   const sh = new Float32Array(36); // 9 x vec4 (rgb, 0)
   for (let y = 0; y < h; y++) {
@@ -190,20 +188,17 @@ export function buildEnvironment(device: GPUDevice, img: EnvironmentImage): GpuE
   }
   for (let k = 0; k < 36; k++) sh[k] /= PI;
 
-  let mips = 1;
-  while (w >> mips >= 32 && h >> mips >= 16) mips++;
-  const usage = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST;
-  const src = device.createTexture({ size: [w, h], format: "rgba16float", usage, mipLevelCount: mips });
+  const levels: Uint16Array<ArrayBuffer>[] = [];
   let level = img.rgb, lw = w, lh = h;
-  for (let m = 0; m < mips; m++) {
+  for (;;) {
     const half = new Uint16Array(lw * lh * 4);
     for (let i = 0; i < lw * lh; i++) {
       for (let c = 0; c < 3; c++) half[4 * i + c] = toHalf(Math.min(level[3 * i + c], 60000));
       half[4 * i + 3] = 0x3c00;
     }
-    device.queue.writeTexture({ texture: src, mipLevel: m }, half, { bytesPerRow: lw * 8, rowsPerImage: lh }, [lw, lh]);
-    if (m + 1 === mips) break;
+    levels.push(half);
     const nw = lw >> 1, nh = lh >> 1;
+    if (nw < 32 || nh < 16) return { width: w, height: h, sh, levels, sunDir: img.sunDir };
     const next = new Float32Array(nw * nh * 3);
     for (let y = 0; y < nh; y++)
       for (let x = 0; x < nw; x++)
@@ -212,48 +207,4 @@ export function buildEnvironment(device: GPUDevice, img: EnvironmentImage): GpuE
             level[((2 * y + 1) * lw + 2 * x) * 3 + c] + level[((2 * y + 1) * lw + 2 * x + 1) * 3 + c]);
     level = next; lw = nw; lh = nh;
   }
-
-  const dst = device.createTexture({
-    size: [w, h], format: "rgba16float", mipLevelCount: mips,
-    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
-  });
-  const layout = device.createBindGroupLayout({
-    entries: [
-      { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-      { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } },
-      { binding: 2, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } },
-      { binding: 3, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rgba16float" } },
-    ],
-  });
-  const pipeline = device.createComputePipeline({
-    layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
-    compute: { module: device.createShaderModule({ code: prefilterSrc }), entryPoint: "main" },
-  });
-  const sampler = device.createSampler({
-    addressModeU: "repeat", addressModeV: "clamp-to-edge", magFilter: "linear", minFilter: "linear", mipmapFilter: "linear",
-  });
-  const srcView = src.createView();
-  const enc = device.createCommandEncoder();
-  const temp: GPUBuffer[] = [];
-  for (let m = 0; m < mips; m++) {
-    const t = mips > 1 ? m / (mips - 1) : 0;
-    const ubo = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    device.queue.writeBuffer(ubo, 0, new Float32Array([t * t, mips, w, 0]));
-    temp.push(ubo);
-    const group = device.createBindGroup({
-      layout, entries: [{ binding: 0, resource: { buffer: ubo } }, { binding: 1, resource: srcView },
-        { binding: 2, resource: sampler }, { binding: 3, resource: dst.createView({ baseMipLevel: m, mipLevelCount: 1 }) }],
-    });
-    const pass = enc.beginComputePass();
-    pass.setPipeline(pipeline);
-    pass.setBindGroup(0, group);
-    pass.dispatchWorkgroups(Math.ceil((w >> m) / 8), Math.ceil((h >> m) / 8));
-    pass.end();
-  }
-  device.queue.submit([enc.finish()]);
-  device.queue.onSubmittedWorkDone().then(() => {
-    src.destroy();
-    for (const b of temp) b.destroy();
-  });
-  return { view: dst.createView(), texture: dst, mips, sh, sunDir: img.sunDir };
 }

@@ -68,7 +68,7 @@ Link the static library and use the same scene API. The bundled demo needs no si
 
 ## In the browser
 
-Stream a live run, or replay saved ones, in any WebGPU browser. The browser renders the same shaders as the native window.
+Stream a live run, or replay saved ones, in any modern browser. With WebGPU it renders the same shaders as the native window; without, it falls back to WebGL2 and looks the same.
 
 ```python
 from rillfacet.scene_api import Scene

@@ -6,7 +6,7 @@
 // metallic / roughness. Settings are remembered in this browser.
 import { ENVIRONMENTS, MATCAPS, matcapDefaultTint } from "./environment";
 import { applyStyleDefaults, defaultSettings, type DisplaySettings, type StyleName, STYLES } from "./frame";
-import { type ObjectDisplay, type Renderer } from "./renderer";
+import { type ObjectDisplay, type SceneRenderer } from "./scene";
 
 const KEY = "rillfacet.display.v1";
 
@@ -16,7 +16,7 @@ export class DisplayPanel {
   private root: HTMLElement;
   onChange: () => void = () => {};
 
-  constructor(root: HTMLElement, private renderer: Renderer) {
+  constructor(root: HTMLElement, private renderer: SceneRenderer) {
     this.root = root;
     this.load();
     root.addEventListener("input", () => this.changed());
@@ -264,7 +264,7 @@ export class DisplayPanel {
     // Per object.
     const objs = r.objectNames();
     if (objs.length) rows.push(this.heading("Objects"));
-    for (const { name } of objs) {
+    for (const name of objs) {
       const d = r.displayOf(name);
       const box = document.createElement("div");
       box.className = "d-object";

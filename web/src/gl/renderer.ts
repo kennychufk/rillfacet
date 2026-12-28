@@ -2,88 +2,105 @@
 // clips embedded in pages (src/embed). It draws the passes of the WebGPU
 // renderer (../renderer.ts), the reference for how everything looks:
 //
-//   1. sun shadow map                    4. main color pass (MSAA, HDR):
-//   2. prepass: depth, normals, ids         opaque meshes, then the grid
-//      (+ ground)                        5. composite: background, outlines,
-//   3. SSAO + blur                          sRGB -> canvas; then text
+//   1. sun shadow map                    5. see-through meshes: weighted
+//   2. prepass: depth, normals, ids         blended OIT against the opaque depth
+//      (+ ground)                        6. composite: background, tone map,
+//   3. SSAO + blur                          outlines, sRGB -> canvas
+//   4. main color pass (MSAA, HDR):      7. overlay lines, text
+//      opaque meshes, then the grid; or
+//      the grid, then wires
 //
-// WebGL2 has no storage buffers: rigid bodies are a static vertex buffer of
-// body-local corners with the poses in a texture, boxes are instances.
-// The frame constants, rulers and text layout are shared (../frame.ts,
-// ../text.ts); shaders/*.glsl are ports of the WGSL. Compare the two with
-// tools/golden_gl.py. So far: Studio style, solid shading, opaque objects.
+// The scene's CPU side is shared (../scene.ts), as are the frame constants
+// (../frame.ts) and the text layout (../text.ts); shaders/*.glsl are ports of
+// the WGSL. WebGL2 has no storage buffers: rigid bodies are a static vertex
+// buffer of body-local corners with poses and flags in textures, boxes are
+// instances. Compare the two with tools/golden_gl.py.
 import geometryVert from "./shaders/geometry.vert.glsl";
-import surfaceStudio from "./shaders/surface.frag.glsl?style=studio";
+import surfaceFrag from "./shaders/surface.frag.glsl";
 import prepassFrag from "./shaders/prepass.frag.glsl";
-import emptyFrag from "./shaders/empty.frag.glsl";
+import shadowFrag from "./shaders/shadow.frag.glsl";
 import fullscreenVert from "./shaders/fullscreen.vert.glsl";
 import gridFrag from "./shaders/grid.frag.glsl";
 import ssaoFrag from "./shaders/ssao.frag.glsl";
 import compositeFrag from "./shaders/composite.frag.glsl";
+import linesVert from "./shaders/lines.vert.glsl";
+import linesFrag from "./shaders/lines.frag.glsl";
 import textVert from "./shaders/text.vert.glsl";
 import textFrag from "./shaders/text.frag.glsl";
-import { type Arr } from "../protocol";
-import { defaultSettings, F, fillFrame, packColor, rulers, type SceneObject, sceneLabels } from "../frame";
-import { BOX_CORNERS, BOX_TRIS, RigidGeo } from "../geometry";
-import { Camera, type Vec3 } from "../math";
-import { type FontInfo, GLYPH_FLOATS, type Label, TextLayout } from "../text";
-import { buildPrograms, type Context, createContext, framebuffer, type Program, type ProgramSource, renderbuffer, texture } from "./context";
+import { F, fillFrame } from "../frame";
+import { BOX_CORNERS, BOX_TRIS, type RigidGeo } from "../geometry";
+import { type BoxObject, type RigidObject, SceneRenderer } from "../scene";
+import { type IdPixel } from "../selection";
+import { type FontInfo, GLYPH_FLOATS, TextLayout } from "../text";
+import {
+  compiled, type Context, createContext, finishProgram, framebuffer, type Program, type ProgramJob, type ProgramSource,
+  renderbuffer, startProgram, texture,
+} from "./context";
+import { type Looks } from "./looks";
 
 const SHADOW_SIZE = 2048;
-const DATA_WIDTH = 1024; // texels per row of the data textures (geometry.vert.glsl)
+const DATA_WIDTH = 1024; // texels per row of the pose and segment textures (geometry.vert.glsl)
+const FACE_WIDTH = 2048; // and of the face flags
 const BOX_WORDS = 7; // per box: lo, hi, packed color
+const LINE_FLOATS = 16;
 
-const MESH = ["object_id", "counts"];
-const SOURCES = {
-  rigidMain: { vert: geometryVert, frag: surfaceStudio, defines: ["RIGID"], samplers: ["poses", "segments", "shadow_map", "ao_tex"], uniforms: MESH },
-  rigidPre: { vert: geometryVert, frag: prepassFrag, defines: ["RIGID"], samplers: ["poses", "segments"], uniforms: MESH },
-  rigidShadow: { vert: geometryVert, frag: emptyFrag, defines: ["RIGID", "SHADOW"], samplers: ["poses", "segments"], uniforms: MESH },
-  boxesMain: { vert: geometryVert, frag: surfaceStudio, samplers: ["poses", "segments", "shadow_map", "ao_tex"], uniforms: MESH },
-  boxesPre: { vert: geometryVert, frag: prepassFrag, uniforms: MESH },
-  boxesShadow: { vert: geometryVert, frag: emptyFrag, defines: ["SHADOW"], uniforms: MESH },
-  gridMain: { vert: fullscreenVert, frag: gridFrag, samplers: ["poses", "segments", "shadow_map", "ao_tex"] },
+type Pass = "Main" | "Transparent" | "Wire" | "Pre" | "Shadow";
+type Textures = Record<string, WebGLTexture>;
+
+// Programs by name; the color passes of a mesh also by style, "rigidMain:pbr".
+const SCREEN: Record<string, ProgramSource> = {
+  gridMain: { vert: fullscreenVert, frag: gridFrag },
   gridPre: { vert: fullscreenVert, frag: gridFrag, defines: ["PREPASS"] },
-  ssao: { vert: fullscreenVert, frag: ssaoFrag, samplers: ["depth_tex", "normal_tex"] },
-  blur: { vert: fullscreenVert, frag: ssaoFrag, defines: ["BLUR"], samplers: ["depth_tex", "ao_raw"] },
-  composite: { vert: fullscreenVert, frag: compositeFrag, samplers: ["color_tex", "id_tex", "depth_tex", "normal_tex"] },
-  text: { vert: textVert, frag: textFrag, samplers: ["depth_tex", "font_atlas"] },
-} satisfies Record<string, ProgramSource>;
-type Pass = "Main" | "Pre" | "Shadow";
+  ssao: { vert: fullscreenVert, frag: ssaoFrag },
+  blur: { vert: fullscreenVert, frag: ssaoFrag, defines: ["BLUR"] },
+  composite: { vert: fullscreenVert, frag: compositeFrag },
+  compositeOit: { vert: fullscreenVert, frag: compositeFrag, defines: ["OIT"] },
+  lines: { vert: linesVert, frag: linesFrag },
+  text: { vert: textVert, frag: textFrag },
+};
+const MESH: Record<Pass, [string, string[]]> = {
+  Main: [surfaceFrag, []], Transparent: [surfaceFrag, ["OIT"]], Wire: [surfaceFrag, ["WIRE"]],
+  Pre: [prepassFrag, []], Shadow: [shadowFrag, ["SHADOW"]],
+};
+const CORE = ["rigidMain", "rigidPre", "rigidShadow", "boxesMain", "boxesPre", "boxesShadow",
+  "gridMain", "gridPre", "ssao", "blur", "composite", "text"];
+const EXTRA = ["rigidTransparent", "boxesTransparent", "compositeOit", "rigidWire", "boxesWire", "lines"];
 
-interface Rigid {
-  kind: "rigid"; id: number; geo: RigidGeo; vao: WebGLVertexArrayObject; buffers: WebGLBuffer[];
-  poses: WebGLTexture; segments: WebGLTexture;
-  poseData: Float32Array; // whole texture rows
-  bounds: [Vec3, Vec3] | null;
+function programSource(key: string): ProgramSource {
+  if (SCREEN[key]) return SCREEN[key];
+  const [, shape, pass, style] = key.match(/^(rigid|boxes)([A-Z]\w+)(?::(\w+))?$/)!;
+  const [frag, defines] = MESH[pass as Pass];
+  return {
+    vert: geometryVert, frag,
+    defines: [...defines, ...(shape === "rigid" ? ["RIGID"] : []), ...(style ? [`STYLE_${style.toUpperCase()}`] : [])],
+  };
 }
 
-interface Boxes { // also points, as boxes of their size
-  kind: "boxes"; id: number; obj: SceneObject; vao: WebGLVertexArrayObject; buffers: WebGLBuffer[];
-  count: number; bounds: [Vec3, Vec3] | null;
-}
+interface Mesh { vao: WebGLVertexArrayObject; buffers: WebGLBuffer[]; faces: WebGLTexture | null; faceRows: number }
+interface RigidGpu extends Mesh { poses: WebGLTexture; segments: WebGLTexture; rows: number }
+interface BoxesGpu extends Mesh { flags: number } // of the one segment
+type Geometry = RigidObject<RigidGpu> | BoxObject<BoxesGpu>;
 
-interface Labels { kind: "labels"; obj: SceneObject; values: ArrayLike<number> | null }
-
-type Drawn = Rigid | Boxes;
-
-export class GLRenderer {
-  camera = new Camera();
-  settings = defaultSettings();
-  maxPixelRatio = Infinity;
-  private objects = new Map<string, Drawn | Labels>();
-  private nextId = 1;
-  private size: [number, number] = [0, 0];
+export class GLRenderer extends SceneRenderer<RigidGpu, BoxesGpu> {
+  readonly backend = "WebGL2";
+  // Set to draw the MatCap and Environment PBR styles (else: Studio).
+  looks: Looks | null = null;
+  private programs = new Map<string, Program>();
+  private jobs = new Map<string, ProgramJob>();
   private frame = new Float32Array(F.size);
   private frameBuf: WebGLBuffer;
   private emptyVao: WebGLVertexArrayObject;
   private shadow: { tex: WebGLTexture; fb: WebGLFramebuffer };
-  private tex: Record<string, WebGLTexture> = {};
+  private tex: Textures = {};
   private buf: WebGLRenderbuffer[] = [];
   private fb: Record<string, WebGLFramebuffer> = {};
+  private oit = false; // the targets of see-through meshes exist
   private boxTemplate: WebGLBuffer;
-  private text: { layout: TextLayout; atlas: WebGLTexture; vao: WebGLVertexArrayObject; glyphs: WebGLBuffer } | null = null;
+  private lines: { vao: WebGLVertexArrayObject; items: WebGLBuffer };
+  private text: { atlas: WebGLTexture; vao: WebGLVertexArrayObject; items: WebGLBuffer } | null = null;
 
-  private constructor(private ctx: Context, private programs: Record<keyof typeof SOURCES, Program>, readonly canvas: HTMLCanvasElement) {
+  private constructor(readonly ctx: Context, canvas: HTMLCanvasElement) {
+    super(canvas);
     const { gl } = ctx;
     this.frameBuf = gl.createBuffer()!;
     gl.bindBuffer(gl.UNIFORM_BUFFER, this.frameBuf);
@@ -99,14 +116,34 @@ export class GLRenderer {
     for (let k = 0; k < 36; k++)
       for (let c = 0; c < 3; c++) t.push(...BOX_CORNERS.slice(3 * BOX_TRIS[k - (k % 3) + c], 3 * BOX_TRIS[k - (k % 3) + c] + 3));
     this.boxTemplate = this.buffer(new Float32Array(t));
+    this.lines = this.instances(LINE_FLOATS);
     gl.disable(gl.CULL_FACE);
     gl.disable(gl.DITHER);
-    gl.stencilFunc(gl.ALWAYS, 1, 0xff);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
   }
 
   static async create(canvas: HTMLCanvasElement): Promise<GLRenderer> {
-    const ctx = createContext(canvas);
-    return new GLRenderer(ctx, await buildPrograms(ctx, SOURCES), canvas);
+    const r = new GLRenderer(createContext(canvas), canvas);
+    r.warm(CORE);
+    for (const j of r.jobs.values()) await compiled(r.ctx, j);
+    for (const key of CORE) r.program(key);
+    return r;
+  }
+
+  // Starts compiling programs in the background, by default those of the
+  // features a session may turn on; any other compiles at its first use.
+  warm(keys = EXTRA) {
+    for (const k of keys) if (!this.programs.has(k) && !this.jobs.has(k)) this.jobs.set(k, startProgram(this.ctx, programSource(k)));
+  }
+
+  private program(key: string): Program {
+    let p = this.programs.get(key);
+    if (!p) {
+      this.warm([key]);
+      this.programs.set(key, (p = finishProgram(this.ctx, this.jobs.get(key)!, key)));
+      this.jobs.delete(key);
+    }
+    return p;
   }
 
   // Frees the GPU memory now (pages may hold many viewers, browsers about 16
@@ -120,12 +157,8 @@ export class GLRenderer {
     const { gl } = this.ctx;
     const atlas = texture(gl, gl.RGBA8, info.width, info.height, gl.LINEAR);
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, info.width, info.height, gl.RGBA, gl.UNSIGNED_BYTE, image);
-    const vao = gl.createVertexArray()!;
-    const glyphs = gl.createBuffer()!;
-    gl.bindVertexArray(vao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, glyphs);
-    for (let i = 0; i < GLYPH_FLOATS / 4; i++) this.attribute(i, 4, GLYPH_FLOATS * 4, i * 16, 1);
-    this.text = { layout: new TextLayout(info), atlas, vao, glyphs };
+    this.text = { atlas, ...this.instances(GLYPH_FLOATS) };
+    this.layout = new TextLayout(info);
   }
 
   private buffer(data: ArrayBufferView): WebGLBuffer {
@@ -134,6 +167,16 @@ export class GLRenderer {
     gl.bindBuffer(gl.ARRAY_BUFFER, b);
     gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
     return b;
+  }
+
+  // An instanced overlay: `floats` per item, as vec4 attributes.
+  private instances(floats: number) {
+    const { gl } = this.ctx;
+    const vao = gl.createVertexArray()!, items = gl.createBuffer()!;
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, items);
+    for (let i = 0; i < floats / 4; i++) this.attribute(i, 4, floats * 4, i * 16, 1);
+    return { vao, items };
   }
 
   // A float attribute of the bound buffer, for the bound vertex array.
@@ -153,28 +196,8 @@ export class GLRenderer {
 
   // -- scene --------------------------------------------------------------
 
-  setScene(objects: SceneObject[]) {
+  protected newRigid(geo: RigidGeo): RigidGpu {
     const { gl } = this.ctx;
-    for (const o of this.objects.values()) {
-      if (o.kind === "labels") continue;
-      gl.deleteVertexArray(o.vao);
-      for (const b of o.buffers) gl.deleteBuffer(b);
-      if (o.kind === "rigid") for (const t of [o.poses, o.segments]) gl.deleteTexture(t);
-    }
-    this.objects.clear();
-    this.nextId = 1;
-    for (const o of objects) {
-      if (o.attrs?.display?.visible === false) continue;
-      if (o.kind === "rigid_mesh") this.objects.set(o.name, this.makeRigid(o));
-      else if (o.kind === "boxes" || o.kind === "points") this.objects.set(o.name, this.makeBoxes(o));
-      else if (o.kind === "labels") this.objects.set(o.name, { kind: "labels", obj: o, values: o.arrays.values?.data ?? null });
-    }
-  }
-
-  private makeRigid(o: SceneObject): Rigid {
-    const { gl } = this.ctx;
-    const id = this.nextId++;
-    const geo = new RigidGeo(o.name, id, o);
     // Corners in triangle order: position, flat normal, (body, face).
     const data = new Float32Array(geo.T * 3 * 8), ints = new Uint32Array(data.buffer);
     const L = geo.local;
@@ -199,55 +222,15 @@ export class GLRenderer {
     this.intAttribute(2, 2, 32, 24);
     const offsets = this.buffer(geo.offsets);
     this.attribute(3, 3, 16, 0, 1);
-
-    const S = geo.numSegments;
-    const rows = Math.max(1, Math.ceil((2 * S) / DATA_WIDTH));
-    const poseData = new Float32Array(rows * DATA_WIDTH * 4);
-    const r: Rigid = {
-      kind: "rigid", id, geo, vao, buffers: [corners, offsets], poseData, bounds: null,
+    const S = geo.numSegments, rows = Math.max(1, Math.ceil((2 * S) / DATA_WIDTH));
+    return {
+      vao, buffers: [corners, offsets], faces: null, faceRows: 0, rows,
       poses: texture(gl, gl.RGBA32F, DATA_WIDTH, rows),
       segments: texture(gl, gl.RG32UI, DATA_WIDTH, Math.max(1, Math.ceil(S / DATA_WIDTH))),
     };
-    this.setColors(r, o.arrays.segment_colors);
-    if (o.arrays.poses) this.setPoses(r, o.arrays.poses);
-    else {
-      for (let s = 0; s < S; s++) poseData[8 * s + 7] = 1; // identity rotations
-      this.uploadPoses(r);
-    }
-    return r;
   }
 
-  private setColors(r: Rigid, colors: Arr) {
-    const { gl } = this.ctx;
-    const S = r.geo.numSegments, c = colors.data;
-    const rows = Math.max(1, Math.ceil(S / DATA_WIDTH));
-    const data = new Uint32Array(rows * DATA_WIDTH * 2);
-    for (let s = 0; s < S; s++) {
-      data[2 * s] = packColor(c[3 * s], c[3 * s + 1], c[3 * s + 2]);
-      data[2 * s + 1] = r.geo.segmentVisible(s) ? 0 : 1;
-    }
-    gl.bindTexture(gl.TEXTURE_2D, r.segments);
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, DATA_WIDTH, rows, gl.RG_INTEGER, gl.UNSIGNED_INT, data);
-  }
-
-  private setPoses(r: Rigid, p: Arr) {
-    const d = r.poseData, S = r.geo.numSegments;
-    for (let s = 0; s < S; s++) {
-      for (let k = 0; k < 3; k++) d[8 * s + k] = p.data[7 * s + k];
-      for (let k = 0; k < 4; k++) d[8 * s + 4 + k] = p.data[7 * s + 3 + k];
-    }
-    r.geo.poses = p.data as Float32Array;
-    this.uploadPoses(r);
-  }
-
-  private uploadPoses(r: Rigid) {
-    const { gl } = this.ctx;
-    gl.bindTexture(gl.TEXTURE_2D, r.poses);
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, DATA_WIDTH, r.poseData.length / (4 * DATA_WIDTH), gl.RGBA, gl.FLOAT, r.poseData);
-    r.bounds = r.geo.bounds();
-  }
-
-  private makeBoxes(o: SceneObject): Boxes {
+  protected newBoxes(): BoxesGpu {
     const { gl } = this.ctx;
     const vao = gl.createVertexArray()!;
     gl.bindVertexArray(vao);
@@ -258,172 +241,209 @@ export class GLRenderer {
     this.attribute(3, 3, BOX_WORDS * 4, 0, 1);
     this.attribute(4, 3, BOX_WORDS * 4, 12, 1);
     this.intAttribute(5, 1, BOX_WORDS * 4, 24, 1);
-    const b: Boxes = { kind: "boxes", id: this.nextId++, obj: { ...o, arrays: { ...o.arrays } }, vao, buffers: [inst], count: 0, bounds: null };
-    this.fillBoxes(b);
-    return b;
+    return { vao, buffers: [inst], faces: null, faceRows: 0, flags: 0 };
   }
 
-  private fillBoxes(b: Boxes) {
+  protected uploadPoses(o: RigidObject<RigidGpu>) {
+    this.upload(o.gpu.poses, o.poseData, DATA_WIDTH, 4, this.ctx.gl.RGBA, this.ctx.gl.FLOAT);
+  }
+
+  protected uploadBoxes(o: BoxObject<BoxesGpu>) {
     const { gl } = this.ctx;
-    const { attrs, arrays } = b.obj;
-    const points = b.obj.kind === "points" ? arrays.points.data : null;
-    const n = (points ?? arrays.lo.data).length / 3;
+    const n = o.geo.boxes, pos = o.geo.pos;
     const data = new Float32Array(n * BOX_WORDS), ints = new Uint32Array(data.buffer);
-    const lo: Vec3 = [Infinity, Infinity, Infinity], hi: Vec3 = [-Infinity, -Infinity, -Infinity];
-    const colors = arrays.colors?.data;
     for (let i = 0; i < n; i++) {
+      const at = i * BOX_WORDS;
       for (let k = 0; k < 3; k++) {
-        const r = points ? (arrays.radii?.data[i] ?? attrs.radius) : 0;
-        const x = points ? points[3 * i + k] - r : arrays.lo.data[3 * i + k];
-        const y = points ? points[3 * i + k] + r : arrays.hi.data[3 * i + k];
-        data[i * BOX_WORDS + k] = x;
-        data[i * BOX_WORDS + 3 + k] = y;
-        lo[k] = Math.min(lo[k], x, y);
-        hi[k] = Math.max(hi[k], x, y);
+        data[at + k] = pos[24 * i + k]; // corner 0
+        data[at + 3 + k] = pos[24 * i + 18 + k]; // corner 6, the opposite one
       }
-      ints[i * BOX_WORDS + 6] = colors ? packColor(colors[3 * i], colors[3 * i + 1], colors[3 * i + 2])
-        : packColor(attrs.color[0], attrs.color[1], attrs.color[2]);
+      ints[at + 6] = o.colors[i];
     }
-    gl.bindBuffer(gl.ARRAY_BUFFER, b.buffers[0]);
+    gl.bindBuffer(gl.ARRAY_BUFFER, o.gpu.buffers[0]);
     gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
-    b.count = n;
-    b.bounds = n ? [lo, hi] : null;
   }
 
-  // Dynamic state of one frame: {object: {field: array}}.
-  applyFrame(objects: Record<string, Record<string, Arr>>) {
-    for (const [name, fields] of Object.entries(objects)) {
-      const o = this.objects.get(name);
-      if (!o) continue;
-      if (o.kind === "rigid") {
-        if (fields.segment_colors) this.setColors(o, fields.segment_colors);
-        if (fields.poses) this.setPoses(o, fields.poses);
-      } else if (o.kind === "labels") {
-        if (fields.values) o.values = fields.values.data;
-      } else {
-        Object.assign(o.obj.arrays, fields);
-        this.fillBoxes(o);
-      }
-    }
+  protected uploadSegments(o: Geometry, segments: Uint32Array) {
+    const { gl } = this.ctx;
+    if (o.kind === "rigid") this.upload(o.gpu.segments, segments, DATA_WIDTH, 2, gl.RG_INTEGER, gl.UNSIGNED_INT);
+    else o.gpu.flags = segments[1];
   }
 
-  // World bounds of everything drawn.
-  bounds(): [Vec3, Vec3] | null {
-    const lo: Vec3 = [Infinity, Infinity, Infinity], hi: Vec3 = [-Infinity, -Infinity, -Infinity];
-    for (const o of this.objects.values()) {
-      if (o.kind === "labels" || !o.bounds) continue;
-      for (let k = 0; k < 3; k++) {
-        lo[k] = Math.min(lo[k], o.bounds[0][k]);
-        hi[k] = Math.max(hi[k], o.bounds[1][k]);
-      }
+  protected uploadFaces(o: Geometry, faces: Uint32Array) {
+    const { gl } = this.ctx, g = o.gpu;
+    const rows = Math.max(1, Math.ceil(faces.length / FACE_WIDTH));
+    if (rows > g.faceRows) {
+      gl.deleteTexture(g.faces);
+      g.faces = texture(gl, gl.R8UI, FACE_WIDTH, rows);
+      g.faceRows = rows;
     }
-    return lo[0] <= hi[0] ? [lo, hi] : null;
+    this.upload(g.faces!, Uint8Array.from(faces), FACE_WIDTH, 1, gl.RED_INTEGER, gl.UNSIGNED_BYTE);
+  }
+
+  // Texels in reading order: the full rows, then the last one's part.
+  private upload(t: WebGLTexture, data: Float32Array | Uint32Array | Uint8Array, width: number, channels: number, format: number, type: number) {
+    const { gl } = this.ctx;
+    const texels = data.length / channels, rows = Math.floor(texels / width), rest = texels - rows * width;
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    if (rows) gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, rows, format, type, data);
+    if (rest) gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, rows, rest, 1, format, type, data, rows * width * channels);
+  }
+
+  protected free(o: Geometry) {
+    const { gl } = this.ctx, g = o.gpu;
+    gl.deleteVertexArray(g.vao);
+    for (const b of g.buffers) gl.deleteBuffer(b);
+    gl.deleteTexture(g.faces);
+    if ("poses" in g) for (const t of [g.poses, g.segments]) gl.deleteTexture(t);
   }
 
   // -- drawing ------------------------------------------------------------
 
-  private ensureTargets() {
+  private ensureTargets(oit: boolean) {
     const { gl, samples } = this.ctx;
-    const dpr = Math.min(window.devicePixelRatio || 1, this.maxPixelRatio);
-    const w = Math.max(1, Math.floor(this.canvas.clientWidth * dpr));
-    const h = Math.max(1, Math.floor(this.canvas.clientHeight * dpr));
-    if (w === this.size[0] && h === this.size[1]) return;
-    this.canvas.width = w;
-    this.canvas.height = h;
-    this.size = [w, h];
-    for (const t of Object.values(this.tex)) gl.deleteTexture(t);
-    for (const b of this.buf) gl.deleteRenderbuffer(b);
-    for (const f of Object.values(this.fb)) gl.deleteFramebuffer(f);
-    const T = (this.tex = {
-      color: texture(gl, gl.RGBA16F, w, h), normal: texture(gl, gl.RGBA16F, w, h), ids: texture(gl, gl.RGBA32UI, w, h),
-      depth: texture(gl, gl.DEPTH32F_STENCIL8, w, h), aoRaw: texture(gl, gl.R8, w, h), ao: texture(gl, gl.R8, w, h),
-    });
-    this.buf = [renderbuffer(gl, samples, gl.RGBA16F, w, h), renderbuffer(gl, samples, gl.DEPTH_COMPONENT32F, w, h)];
-    this.fb = {
-      main: framebuffer(gl, [this.buf[0]], { attachment: gl.DEPTH_ATTACHMENT, target: this.buf[1] }),
-      resolved: framebuffer(gl, [T.color]),
-      pre: framebuffer(gl, [T.normal, T.ids], { attachment: gl.DEPTH_STENCIL_ATTACHMENT, target: T.depth }),
-      aoRaw: framebuffer(gl, [T.aoRaw]),
-      ao: framebuffer(gl, [T.ao]),
-    };
+    const resized = this.resize();
+    const [w, h] = this.size;
+    if (resized || !this.fb.main) {
+      for (const t of Object.values(this.tex)) gl.deleteTexture(t);
+      for (const b of this.buf) gl.deleteRenderbuffer(b);
+      for (const f of Object.values(this.fb)) gl.deleteFramebuffer(f);
+      const T = (this.tex = {
+        color: texture(gl, gl.RGBA16F, w, h), normal: texture(gl, gl.RGBA16F, w, h), ids: texture(gl, gl.RGBA32UI, w, h),
+        depth: texture(gl, gl.DEPTH32F_STENCIL8, w, h), aoRaw: texture(gl, gl.R8, w, h), ao: texture(gl, gl.R8, w, h),
+      });
+      this.buf = [renderbuffer(gl, samples, gl.DEPTH_COMPONENT32F, w, h), renderbuffer(gl, samples, gl.RGBA16F, w, h)];
+      this.fb = {
+        main: framebuffer(gl, [this.buf[1]], { attachment: gl.DEPTH_ATTACHMENT, target: this.buf[0] }),
+        color: framebuffer(gl, [T.color]),
+        pre: framebuffer(gl, [T.normal, T.ids], { attachment: gl.DEPTH_STENCIL_ATTACHMENT, target: T.depth }),
+        aoRaw: framebuffer(gl, [T.aoRaw]),
+        ao: framebuffer(gl, [T.ao]),
+      };
+      this.oit = false;
+    }
+    if (oit && !this.oit) {
+      this.oit = true;
+      this.tex.accum = texture(gl, gl.RGBA16F, w, h);
+      this.tex.weight = texture(gl, gl.R16F, w, h);
+      this.buf.push(renderbuffer(gl, samples, gl.RGBA16F, w, h), renderbuffer(gl, samples, gl.R16F, w, h));
+      this.fb.oit = framebuffer(gl, this.buf.slice(2), { attachment: gl.DEPTH_ATTACHMENT, target: this.buf[0] });
+      this.fb.accum = framebuffer(gl, [this.tex.accum]);
+      this.fb.weight = framebuffer(gl, [this.tex.weight]);
+    }
   }
 
-  private use(name: keyof typeof SOURCES, textures: (WebGLTexture | null)[] = []): Program {
+  // Makes a program current, with its textures by sampler name.
+  private use(key: string, textures: Textures = {}): Program {
     const { gl } = this.ctx;
-    const p = this.programs[name];
+    const p = this.program(key);
     gl.useProgram(p.program);
-    textures.forEach((t, i) => {
-      gl.activeTexture(gl.TEXTURE0 + i);
-      gl.bindTexture(gl.TEXTURE_2D, t);
-    });
+    for (const [name, unit] of Object.entries(p.units)) {
+      gl.activeTexture(gl.TEXTURE0 + unit);
+      gl.bindTexture(gl.TEXTURE_2D, textures[name] ?? null);
+    }
     gl.activeTexture(gl.TEXTURE0);
     return p;
   }
 
-  private fullscreen(name: keyof typeof SOURCES, textures: (WebGLTexture | null)[] = []) {
+  private fullscreen(key: string, textures: Textures = {}) {
     const { gl } = this.ctx;
-    this.use(name, textures);
+    this.use(key, textures);
     gl.bindVertexArray(this.emptyVao);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 
-  private drawGeometry(pass: Pass) {
+  private drawInstances(key: string, { vao, items }: { vao: WebGLVertexArrayObject; items: WebGLBuffer }, data: Float32Array,
+    floats: number, textures: Textures) {
+    if (!data.length) return;
     const { gl } = this.ctx;
-    // The main pass also samples the shadow map and the ambient occlusion.
-    const lit = pass === "Main" ? [this.shadow.tex, this.tex.ao] : [];
+    gl.bindBuffer(gl.ARRAY_BUFFER, items);
+    gl.bufferData(gl.ARRAY_BUFFER, data, gl.STREAM_DRAW);
+    this.use(key, textures);
+    gl.bindVertexArray(vao);
+    gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, data.length / floats);
+  }
+
+  // `lit`: what the color passes sample.
+  private drawGeometry(pass: Pass, lit: Textures = {}, style = "") {
+    const { gl } = this.ctx;
+    // In wireframe shading every mesh is drawn (and pickable) as wires.
+    const all = pass === "Wire" || (pass === "Pre" && this.wireMode);
+    const cut = this.settings.slice.enabled;
     for (const o of this.objects.values()) {
-      if (o.kind === "labels") continue;
-      const p = this.use(`${o.kind}${pass}`, o.kind === "rigid" ? [o.poses, o.segments, ...lit] : [null, null, ...lit]);
-      gl.uniform1ui(p.uniforms.object_id, o.id);
-      gl.bindVertexArray(o.vao);
+      if (o.kind === "labels" || !this.shown(o.name) || !o.geo.numFaces) continue;
+      if (!all && this.transparent(o.name) !== (pass === "Transparent")) continue;
+      const d = this.displayOf(o.name);
+      const { uniforms: u } = this.use(`${o.kind}${pass}${style}`, o.kind === "rigid"
+        ? { ...lit, faces: o.gpu.faces!, poses: o.gpu.poses, segments: o.gpu.segments } : { ...lit, faces: o.gpu.faces! });
+      // Absent in passes that do not use them: setting null does nothing.
+      gl.uniform1ui(u.object_id ?? null, o.id);
+      gl.uniform1i(u.sliced ?? null, cut && d.sliced ? 1 : 0);
+      gl.uniform4f(u.material ?? null, d.metallic, d.roughness, Math.min(Math.max(d.opacity, 0), 1), 0);
+      gl.bindVertexArray(o.gpu.vao);
       if (o.kind === "rigid") {
-        gl.uniform2ui(p.uniforms.counts, o.geo.B, o.geo.T);
+        gl.uniform2ui(u.counts, o.geo.B, o.geo.T);
         gl.drawArraysInstanced(gl.TRIANGLES, 0, 3 * o.geo.T, o.geo.instances);
-      } else gl.drawArraysInstanced(gl.TRIANGLES, 0, 36, o.count);
+      } else {
+        gl.uniform1ui(u.box_flags, o.gpu.flags);
+        gl.drawArraysInstanced(gl.TRIANGLES, 0, 36, o.geo.boxes);
+      }
     }
   }
 
-  private glyphs(): Float32Array {
-    const labels: Label[] = [];
-    for (const o of this.objects.values()) if (o.kind === "labels") labels.push(...sceneLabels(o.obj, o.values));
-    if (this.settings.grid) labels.push(...rulers(this.camera, this.size, this.settings.theme === "dark"));
-    const cam = this.camera, out: number[] = [];
-    this.text!.layout.layout(labels, {
-      eye: cam.eye(), forward: cam.forward(), near: cam.nearPlane(), fovy: cam.fovy, height: this.size[1],
-      ortho: cam.ortho, viewHeight: cam.viewHeight(),
-    }, out);
-    return new Float32Array(out);
+  private target(fb: WebGLFramebuffer | null, [w, h] = this.size) {
+    const { gl } = this.ctx;
+    // Nothing sampled may stay bound while it is drawn to.
+    for (let i = 0; i < 8; i++) {
+      gl.activeTexture(gl.TEXTURE0 + i);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+    }
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+    gl.viewport(0, 0, w, h);
+  }
+
+  // Resolves one MSAA attachment into a texture's framebuffer.
+  private resolve(from: WebGLFramebuffer, attachment: number, to: WebGLFramebuffer) {
+    const { gl } = this.ctx, [w, h] = this.size;
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, from);
+    gl.readBuffer(gl.COLOR_ATTACHMENT0 + attachment);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, to);
+    gl.blitFramebuffer(0, 0, w, h, 0, 0, w, h, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+    gl.invalidateFramebuffer(gl.READ_FRAMEBUFFER, [gl.COLOR_ATTACHMENT0 + attachment]);
   }
 
   render() {
-    this.ensureTargets();
     const { gl } = this.ctx;
-    const S = this.settings, [w, h] = this.size, T = this.tex;
+    const S = this.settings, wire = this.wireMode;
+    const seeThrough = !wire && [...this.objects.values()].some((o) => o.kind !== "labels" && this.shown(o.name) && this.transparent(o.name));
+    this.ensureTargets(seeThrough);
+    this.syncFlags();
+    const T = this.tex;
     const ground = S.grid || S.groundShadow;
-    fillFrame(this.frame, { camera: this.camera, settings: S, size: this.size, bounds: this.bounds(), env: null });
+    // The style's inputs; without them the settings' style is drawn as Studio.
+    const look = this.looks || S.style === "technical" ? S.style : "studio";
+    const style = look === "studio" ? "" : `:${look}`;
+    const env = look === "pbr" ? this.looks!.environment(S.environment) : null;
+    const lit: Textures = { shadow_map: this.shadow.tex, ao_tex: T.ao };
+    if (look === "matcap") lit.matcap_tex = this.looks!.matcap(S.matcap);
+    if (env) lit.env_tex = env.tex;
+    fillFrame(this.frame, { camera: this.camera, settings: look === S.style ? S : { ...S, style: look }, size: this.size, bounds: this.bounds(), env });
     gl.bindBuffer(gl.UNIFORM_BUFFER, this.frameBuf);
     gl.bufferSubData(gl.UNIFORM_BUFFER, 0, this.frame);
-    const target = (fb: WebGLFramebuffer | null, tw = w, th = h) => {
-      // Nothing sampled may stay bound while it is drawn to.
-      for (let i = 0; i < 4; i++) {
-        gl.activeTexture(gl.TEXTURE0 + i);
-        gl.bindTexture(gl.TEXTURE_2D, null);
-      }
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
-      gl.viewport(0, 0, tw, th);
-    };
+    const { lines, glyphs } = this.overlays();
     gl.disable(gl.BLEND);
     gl.enable(gl.DEPTH_TEST);
     gl.depthMask(true);
-    // 1. Sun shadow map.
-    target(this.shadow.fb, SHADOW_SIZE, SHADOW_SIZE);
+    // 1. Sun shadow map (opaque meshes).
+    this.target(this.shadow.fb, [SHADOW_SIZE, SHADOW_SIZE]);
     gl.clearBufferfv(gl.DEPTH, 0, [1]);
     gl.depthFunc(gl.LESS);
-    if (S.shadows) this.drawGeometry("Shadow");
+    if (S.shadows && !wire) this.drawGeometry("Shadow");
     // 2. Prepass (reversed-Z). Geometry marks its pixels in the stencil and
-    //    the ground fills only the others (see the WebGPU prepassDepth).
-    target(this.fb.pre);
+    //    the ground fills only the others (see the WebGPU prepassDepth);
+    //    see-through meshes take no part (in wireframe shading, all do).
+    this.target(this.fb.pre);
     gl.clearBufferfv(gl.COLOR, 0, [0, 0, 0, 0]);
     gl.clearBufferuiv(gl.COLOR, 1, [0, 0, 0, 0]);
     gl.clearBufferfi(gl.DEPTH_STENCIL, 0, 0, 0);
@@ -440,46 +460,84 @@ export class GLRenderer {
     gl.disable(gl.STENCIL_TEST);
     // 3. Ambient occlusion.
     gl.disable(gl.DEPTH_TEST);
-    if (S.ssao && S.aoStrength > 0) {
-      target(this.fb.aoRaw);
-      this.fullscreen("ssao", [T.depth, T.normal]);
-      target(this.fb.ao);
-      this.fullscreen("blur", [T.depth, T.aoRaw]);
+    if (S.ssao && S.aoStrength > 0 && !wire) {
+      this.target(this.fb.aoRaw);
+      this.fullscreen("ssao", { depth_tex: T.depth, normal_tex: T.normal });
+      this.target(this.fb.ao);
+      this.fullscreen("blur", { depth_tex: T.depth, ao_raw: T.aoRaw });
     } else {
-      target(this.fb.ao);
+      this.target(this.fb.ao);
       gl.clearBufferfv(gl.COLOR, 0, [1, 1, 1, 1]);
     }
-    // 4. Main color pass: opaque meshes, then the grid over the ground.
+    // 4. Main color pass: opaque meshes, then the grid over the ground; in
+    //    wireframe shading (X-ray) the grid first, then wires over everything.
     gl.enable(gl.DEPTH_TEST);
-    target(this.fb.main);
+    this.target(this.fb.main);
     gl.clearBufferfv(gl.COLOR, 0, [0, 0, 0, 0]);
     gl.clearBufferfv(gl.DEPTH, 0, [0]);
-    this.drawGeometry("Main");
+    if (!wire) this.drawGeometry("Main", lit, style);
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-    if (ground) {
-      gl.depthMask(false);
-      this.fullscreen("gridMain", [null, null, this.shadow.tex, T.ao]);
-      gl.depthMask(true);
+    gl.depthMask(false);
+    if (ground) this.fullscreen("gridMain", lit);
+    if (wire) {
+      gl.disable(gl.DEPTH_TEST);
+      this.drawGeometry("Wire", lit);
     }
-    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.fb.main);
-    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.fb.resolved);
-    gl.blitFramebuffer(0, 0, w, h, 0, 0, w, h, gl.COLOR_BUFFER_BIT, gl.NEAREST);
-    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.fb.main);
-    gl.invalidateFramebuffer(gl.READ_FRAMEBUFFER, [gl.COLOR_ATTACHMENT0, gl.DEPTH_ATTACHMENT]);
-    // 5. Composite, then text labels.
-    target(null);
+    this.resolve(this.fb.main, 0, this.fb.color);
+    // 5. See-through meshes: weighted blended OIT against the opaque depth.
+    if (seeThrough) {
+      this.target(this.fb.oit);
+      gl.clearBufferfv(gl.COLOR, 0, [0, 0, 0, 1]);
+      gl.clearBufferfv(gl.COLOR, 1, [0, 0, 0, 0]);
+      gl.blendFuncSeparate(gl.ONE, gl.ONE, gl.ZERO, gl.ONE_MINUS_SRC_ALPHA);
+      this.drawGeometry("Transparent", lit, style);
+      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      this.resolve(this.fb.oit, 0, this.fb.accum);
+      this.resolve(this.fb.oit, 1, this.fb.weight);
+    }
+    gl.invalidateFramebuffer(gl.READ_FRAMEBUFFER, [gl.DEPTH_ATTACHMENT]);
+    // 6. Composite, then overlay lines and text labels.
+    this.target(null);
     gl.disable(gl.DEPTH_TEST);
     gl.disable(gl.BLEND);
-    this.fullscreen("composite", [T.color, T.ids, T.depth, T.normal]);
-    if (this.text) {
-      const glyphs = this.glyphs();
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.text.glyphs);
-      gl.bufferData(gl.ARRAY_BUFFER, glyphs, gl.STREAM_DRAW);
-      gl.enable(gl.BLEND);
-      this.use("text", [T.depth, this.text.atlas]);
-      gl.bindVertexArray(this.text.vao);
-      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, glyphs.length / GLYPH_FLOATS);
-    }
+    this.fullscreen(seeThrough ? "compositeOit" : "composite", {
+      color_tex: T.color, id_tex: T.ids, depth_tex: T.depth, normal_tex: T.normal, accum_tex: T.accum, weight_tex: T.weight,
+    });
+    gl.enable(gl.BLEND);
+    this.drawInstances("lines", this.lines, lines, LINE_FLOATS, { depth_tex: T.depth });
+    if (this.text) this.drawInstances("text", this.text, glyphs, GLYPH_FLOATS, { depth_tex: T.depth, font_atlas: this.text.atlas });
+  }
+
+  async readIds(x0: number, y0: number, w: number, h: number): Promise<IdPixel[]> {
+    const { gl } = this.ctx;
+    const out: IdPixel[] = Array.from({ length: w * h }, () => ({ object: 0, element: 0, segment: 0, flags: 0 }));
+    const [W, H] = this.size;
+    const cx0 = Math.max(x0, 0), cy0 = Math.max(y0, 0);
+    const cw = Math.min(x0 + w, W) - cx0, ch = Math.min(y0 + h, H) - cy0;
+    if (cw <= 0 || ch <= 0 || !this.fb.pre) return out;
+    // Into a buffer first: reading the framebuffer directly would stall.
+    const ids = new Uint32Array(4 * cw * ch);
+    const buf = gl.createBuffer();
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, buf);
+    gl.bufferData(gl.PIXEL_PACK_BUFFER, ids.byteLength, gl.STREAM_READ);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.fb.pre);
+    gl.readBuffer(gl.COLOR_ATTACHMENT1);
+    gl.readPixels(cx0, H - cy0 - ch, cw, ch, gl.RGBA_INTEGER, gl.UNSIGNED_INT, 0);
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+    const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+    gl.flush();
+    while (sync && !gl.isContextLost() && gl.clientWaitSync(sync, 0, 0) === gl.TIMEOUT_EXPIRED) await new Promise((r) => setTimeout(r, 1));
+    gl.deleteSync(sync);
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, buf);
+    gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, ids);
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+    gl.deleteBuffer(buf);
+    for (let y = 0; y < ch; y++)
+      for (let x = 0; x < cw; x++) {
+        const i = 4 * ((ch - 1 - y) * cw + x); // bottom-up
+        out[(y + cy0 - y0) * w + (x + cx0 - x0)] = { object: ids[i], element: ids[i + 1], segment: ids[i + 2], flags: ids[i + 3] };
+      }
+    return out;
   }
 }

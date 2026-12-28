@@ -27,6 +27,9 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
 #top .status { display: flex; align-items: baseline; gap: 8px; min-width: 0; flex: 1; }
 #top .title { font-weight: 600; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #top .clock { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#backend { align-self: center; padding: 0 5px; border: 1px solid var(--line); border-radius: 4px; color: var(--muted);
+  font-size: 10px; cursor: help; }
+#backend[hidden] { display: none; }
 #top .actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 #top label { color: var(--muted); display: flex; align-items: center; gap: 4px; }
 #top button, #top select { font: inherit; color: var(--text); background: #2a2c31;
