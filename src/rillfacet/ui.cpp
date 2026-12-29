@@ -505,6 +505,23 @@ double measurement_value(const Scene& scene, const Measurement& m, glm::vec3* de
   return glm::degrees(std::acos(std::clamp(glm::dot(u, w), -1.0f, 1.0f)));
 }
 
+// "Copy", which reads "Copied" for a moment after a click. The width is fixed,
+// so the button next to it does not move.
+void copy_button(const std::string& text) {
+  ImGuiStorage* state = ImGui::GetStateStorage();
+  const ImGuiID id = ImGui::GetID("copied_at");
+  const float now = float(ImGui::GetTime());
+  const bool copied = now - state->GetFloat(id, -10.0f) < 1.5f;
+  const ImGuiStyle& style = ImGui::GetStyle();
+  const float width = ImGui::CalcTextSize("Copied").x + 2 * style.FramePadding.x;
+  ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(style.FramePadding.x, 0));  // as SmallButton
+  if (ImGui::Button(copied ? "Copied##copy" : "Copy##copy", ImVec2(width, 0))) {
+    ImGui::SetClipboardText(text.c_str());
+    state->SetFloat(id, now);
+  }
+  ImGui::PopStyleVar();
+}
+
 // Rows for one selected element of a mesh (with its owning body).
 void mesh_rows(Table& table, const SurfaceMesh& m, PickMode mode, uint32_t index) {
   uint32_t seg = 0;
@@ -689,7 +706,7 @@ void inspector_panel(Scene& scene, Selection& sel, std::vector<Measurement>& mea
       }
     }
     ImGui::EndTable();
-    if (ImGui::SmallButton("Copy")) ImGui::SetClipboardText(table.clipboard.c_str());
+    copy_button(table.clipboard);
     ImGui::SameLine();
     if (ImGui::SmallButton("Clear selection")) sel.clear();
   }

@@ -180,6 +180,7 @@ body.bare #cameras, body.bare #panel, body.bare #display, body.bare #bar, body.b
 .i-row label { color: var(--text); display: flex; align-items: center; gap: 3px; }
 .i-row input { accent-color: var(--accent); }
 .i-row button:disabled { opacity: 0.35; cursor: default; }
+.i-row button.i-copy { min-width: 7em; }
 #inspect hr { border: 0; border-top: 1px solid var(--line); margin: 4px 0; }
 .i-table td:first-child { color: var(--muted); width: 110px; }
 .i-table tr.i-section td { color: var(--text); font-weight: 600; padding-top: 6px; }

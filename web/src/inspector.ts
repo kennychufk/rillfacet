@@ -16,6 +16,23 @@ const g6 = (v: number) => formatG(v, 6);
 
 type Row = [string, string] | [string]; // name + value, or a section title
 
+// False when the browser refused. A page served over plain http from another
+// machine has no navigator.clipboard, hence the textarea.
+async function copyText(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const area = Object.assign(document.createElement("textarea"), { value: text, readOnly: true });
+    area.style.cssText = "position:fixed;opacity:0";
+    document.body.append(area);
+    area.select();
+    const ok = document.execCommand("copy");
+    area.remove();
+    return ok;
+  }
+}
+
 export class Inspector {
   private modeBtns: HTMLButtonElement[] = [];
   private xray: HTMLInputElement;
@@ -67,8 +84,16 @@ export class Inspector {
       tools.append(el("label", {}, r, name));
     });
     this.table = el("div", { className: "i-table" });
-    const copy = el<HTMLButtonElement>("button", { textContent: "Copy" });
-    copy.addEventListener("click", () => void navigator.clipboard?.writeText(this.copyText));
+    const copy = el<HTMLButtonElement>("button", { textContent: "Copy", className: "i-copy" });
+    copy.setAttribute("aria-live", "polite");
+    let revert = 0;
+    copy.addEventListener("click", async () => {
+      const ok = await copyText(this.copyText);
+      copy.focus();
+      copy.textContent = ok ? "Copied" : "Copy failed";
+      clearTimeout(revert);
+      revert = setTimeout(() => (copy.textContent = "Copy"), 1500);
+    });
     const clear = el<HTMLButtonElement>("button", { textContent: "Clear selection" });
     clear.addEventListener("click", () => {
       ix.selection.clear();
