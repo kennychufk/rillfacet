@@ -7,14 +7,12 @@
 #include "style.glsl"
 
 in vec3 v_world;
-#ifdef MESH
 in vec3 v_normal;
+#ifdef MESH
 in float v_value;
 uniform uint color_mode;
 uniform vec2 scalar_range;
 uniform float cmap_row;
-#else
-flat in vec3 v_normal;
 #endif
 flat in vec3 v_color;
 flat in uvec4 v_ids;
@@ -33,14 +31,6 @@ vec3 base_albedo() {
   if (color_mode != 0u) return value_color(v_value, scalar_range, cmap_row);
 #endif
   return v_color;
-}
-
-vec3 surface_normal() {
-#ifdef MESH
-  return dot(v_normal, v_normal) < 1e-12 ? vec3(0.0, 0.0, 1.0) : normalize(v_normal);
-#else
-  return v_normal;
-#endif
 }
 
 // Coverage (0..1) of this triangle's edges at the pixel; edges flagged flat
@@ -64,7 +54,7 @@ vec3 wire_color(vec3 albedo) {
 // Lit surface color, selection tint and wire overlay.
 vec3 surface_color(vec3 bary_width) {
   Surface s;
-  vec3 n = surface_normal();
+  vec3 n = dot(v_normal, v_normal) < 1e-12 ? vec3(0.0, 0.0, 1.0) : normalize(v_normal);
   s.n = gl_FrontFacing ? n : -n;  // two-sided lighting
   s.p = v_world;
   s.v = view_dir(v_world);

@@ -52,11 +52,9 @@ layout(location = 5) in uint a_color;
 
 out vec3 v_world;
 #ifndef SHADOW
-#ifdef MESH
 out vec3 v_normal;
+#ifdef MESH
 out float v_value;
-#else
-flat out vec3 v_normal;
 #endif
 flat out vec3 v_color;
 flat out uvec4 v_ids;                     // object id, face, segment, segment flags

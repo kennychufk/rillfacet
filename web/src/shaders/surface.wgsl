@@ -1,5 +1,5 @@
 // Shared fragment stages of the web client's meshes, as the native mesh.wgsl
-// does them for flat-shaded, two-sided, uniformly colored faces: lit color
+// does them for two-sided, uniformly colored faces: lit color
 // with selection tints and the wire overlay, see-through (OIT), wireframe
 // shading, prepass ids and shadow depth. Expects `params` (flags, material)
 // and VsOut / ShadowOut (surface_io.wgsl).
@@ -34,7 +34,8 @@ fn wire_color(seg_flags: u32, albedo: vec3f) -> vec3f {
 // Lit surface color, selection tint and wireframe overlay.
 fn surface_color(in: VsOut, front: bool, bary_width: vec3f) -> vec3f {
   var s: Surface;
-  s.n = select(-in.normal, in.normal, front);  // two-sided lighting
+  let n = select(normalize(in.normal), vec3f(0.0, 0.0, 1.0), dot(in.normal, in.normal) < 1e-12);
+  s.n = select(-n, n, front);  // two-sided lighting
   s.p = in.world;
   s.v = view_dir(in.world);
   s.albedo = in.color;

@@ -1,10 +1,10 @@
 // Vertex outputs of the web client's meshes and the shared corner setup
-// (the native mesh.wgsl vs_main for flat-shaded, uniformly colored faces).
+// (the native mesh.wgsl vs_main for uniformly colored faces, flat normals).
 
 struct VsOut {
   @builtin(position) clip: vec4f,
   @location(0) world: vec3f,
-  @location(1) @interpolate(flat) normal: vec3f,
+  @location(1) normal: vec3f,
   @location(2) bary: vec3f,
   @location(3) @interpolate(flat) color: vec3f,
   @location(4) @interpolate(flat) ids: vec4u,  // object id, face, segment, face flags

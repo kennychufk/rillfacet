@@ -307,7 +307,10 @@ export class Renderer extends SceneRenderer<Gpu> {
       this.device.createBuffer({ size: Math.max(16, bytes), usage: usage | GPUBufferUsage.COPY_DST });
     const S = geo.numSegments;
     const params = mk(PARAMS_SIZE, GPUBufferUsage.UNIFORM), poses = mk(32 * Math.max(S, 1)), segments = mk(8 * S), faces = mk(4 * geo.numFaces);
-    const buffers = [params, poses, segments, this.buffer(geo.offsets), this.buffer(geo.local), this.buffer(geo.vertexBody),
+    const local = new Float32Array((geo.smooth ? 6 : 3) * geo.V); // positions, then normals
+    local.set(geo.local);
+    if (geo.smooth) local.set(geo.normals(), 3 * geo.V);
+    const buffers = [params, poses, segments, this.buffer(geo.offsets), this.buffer(local), this.buffer(geo.vertexBody),
       this.buffer(geo.tris), faces];
     const bind = this.group("rigid", buffers.map((buffer, i) => [i, { buffer }]));
     return { params, poses, segments, faces, buffers, bind };
@@ -530,7 +533,7 @@ export class Renderer extends SceneRenderer<Gpu> {
         fl.set(c.range, 12);
         u[14] = c.row;
       } else {
-        u.set(o.kind === "rigid" ? [o.geo.B, o.id, flags, o.geo.T] : [o.id, flags, 0, 0]);
+        u.set(o.kind === "rigid" ? [o.geo.B, o.id, flags | (o.geo.smooth ? 4 : 0), o.geo.T] : [o.id, flags, 0, 0]);
         fl.set([d.metallic, d.roughness, opacity, 0], 4);
       }
       this.device.queue.writeBuffer(o.gpu.params, 0, data);

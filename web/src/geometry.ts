@@ -123,6 +123,7 @@ export function flatEdgeMask(tris: ArrayLike<number>, nf: number, pos: (i: numbe
 
 // Rigid bodies of `instances` envs: body-local template + one pose per segment.
 export class RigidGeo implements MeshGeo {
+  readonly smooth: boolean;
   readonly kind = "mesh";
   readonly V: number; // vertices per instance
   readonly T: number; // faces per instance
@@ -151,6 +152,7 @@ export class RigidGeo implements MeshGeo {
     this.tris = Uint32Array.from(a.triangles.data as ArrayLike<number>);
     this.bodyOffsets = Int32Array.from(a.body_triangle_offsets.data as ArrayLike<number>);
     this.V = this.vertexBody.length;
+    this.smooth = !!o.attrs.smooth;
     this.T = this.tris.length / 3;
     this.B = this.bodyOffsets.length - 1;
     this.faceBody = new Uint32Array(this.T);
@@ -165,6 +167,9 @@ export class RigidGeo implements MeshGeo {
     this.bodyNames = o.attrs.body_names ?? Array.from({ length: this.B }, (_, b) => `body${b}`);
     this.instanceNames = o.attrs.instance_names ?? Array.from({ length: this.instances }, (_, k) => `env${k}`);
   }
+
+  // Body-local vertex normals (if smooth): poses only rotate them.
+  normals() { return vertexNormals(this.local, this.tris, this.V, 1); }
 
   // Built on first use: only picking and wires need them.
   get edges() { return (this.edgeTable ??= buildEdges(this.tris, this.T)); }
@@ -283,6 +288,27 @@ function shifted(v: ArrayLike<number>, offsets: Float32Array, V: number, out: Fl
   for (let i = 0; i < out.length; i++) out[i] = v[i] + offsets[3 * Math.floor(i / (3 * V)) + (i % 3)];
 }
 
+// Area-weighted normals per vertex, not normalized (as mesh.wgsl's
+// vertex_normal), of `copies` of a mesh with V vertices each.
+function vertexNormals(p: Float32Array, t: Uint32Array, V: number, copies: number): Float32Array {
+  const n = new Float32Array(p.length);
+  for (let k = 0; k < copies; k++) {
+    const o = k * V;
+    for (let f = 0; f < t.length; f += 3) {
+      const a = 3 * (t[f] + o), b = 3 * (t[f + 1] + o), c = 3 * (t[f + 2] + o);
+      const ux = p[b] - p[a], uy = p[b + 1] - p[a + 1], uz = p[b + 2] - p[a + 2];
+      const wx = p[c] - p[a], wy = p[c + 1] - p[a + 1], wz = p[c + 2] - p[a + 2];
+      const x = uy * wz - uz * wy, y = uz * wx - ux * wz, z = ux * wy - uy * wx;
+      for (const v of [a, b, c]) {
+        n[v] += x;
+        n[v + 1] += y;
+        n[v + 2] += z;
+      }
+    }
+  }
+  return n;
+}
+
 // A deformable mesh: cloth, or the surface of a soft body.
 export class SurfaceGeo implements MeshGeo {
   readonly kind = "mesh";
@@ -361,25 +387,7 @@ export class SurfaceGeo implements MeshGeo {
     return lo[0] <= hi[0] ? [lo, hi] : null;
   }
 
-  // Area-weighted normals per vertex, not normalized (as mesh.wgsl's vertex_normal).
-  normals(): Float32Array {
-    const p = this.pos, t = this.tris, n = new Float32Array(p.length);
-    for (let k = 0; k < this.instances; k++) {
-      const o = k * this.V;
-      for (let f = 0; f < t.length; f += 3) {
-        const a = 3 * (t[f] + o), b = 3 * (t[f + 1] + o), c = 3 * (t[f + 2] + o);
-        const ux = p[b] - p[a], uy = p[b + 1] - p[a + 1], uz = p[b + 2] - p[a + 2];
-        const wx = p[c] - p[a], wy = p[c + 1] - p[a + 1], wz = p[c + 2] - p[a + 2];
-        const x = uy * wz - uz * wy, y = uz * wx - ux * wz, z = ux * wy - uy * wx;
-        for (const v of [a, b, c]) {
-          n[v] += x;
-          n[v + 1] += y;
-          n[v + 2] += z;
-        }
-      }
-    }
-    return n;
-  }
+  normals() { return vertexNormals(this.pos, this.tris, this.V, this.instances); }
 
   // Flat-edge bits of every face at the current vertices.
   flatMask(angle: number): Uint8Array {

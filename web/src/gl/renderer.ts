@@ -222,9 +222,9 @@ export class GLRenderer extends SceneRenderer<Gpu> {
 
   protected newRigid(geo: RigidGeo): RigidGpu {
     const { gl } = this.ctx;
-    // Corners in triangle order: position, flat normal, (body, face).
+    // Corners in triangle order: position, normal, (body, face).
     const data = new Float32Array(geo.T * 3 * 8), ints = new Uint32Array(data.buffer);
-    const L = geo.local;
+    const L = geo.local, smooth = geo.smooth ? geo.normals() : null;
     for (let t = 0; t < geo.T; t++) {
       const [a, b, c] = [0, 1, 2].map((k) => 3 * geo.tris[3 * t + k]);
       const u = [0, 1, 2].map((k) => L[b + k] - L[a + k]), w = [0, 1, 2].map((k) => L[c + k] - L[a + k]);
@@ -233,7 +233,8 @@ export class GLRenderer extends SceneRenderer<Gpu> {
       n = l > 1e-15 ? n.map((x) => x / l) : [0, 0, 1];
       [a, b, c].forEach((v, k) => {
         const at = (3 * t + k) * 8;
-        data.set([L[v], L[v + 1], L[v + 2], ...n], at);
+        const m = smooth?.subarray(v, v + 3), len = m ? Math.hypot(...m) : 0;
+        data.set([L[v], L[v + 1], L[v + 2], ...(m && len > 1e-15 ? m.map((x) => x / len) : n)], at);
         ints[at + 6] = geo.vertexBody[v / 3];
         ints[at + 7] = t;
       });

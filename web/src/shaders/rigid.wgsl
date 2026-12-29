@@ -3,7 +3,7 @@
 // rigid mesh (instance = env). As the native mesh.wgsl, the vertex shader
 // "pulls" positions from storage buffers (vertex k of an instance is corner
 // k%3 of its triangle k/3), which gives flat normals and barycentric
-// coordinates (for wires) for free. Faces and segments are numbered as the
+// coordinates (for wires) for free; smooth meshes bring vertex normals. Faces and segments are numbered as the
 // native viewer's merged mesh of all instances: face = instance * T + t,
 // segment = instance * B + body. Fragment stages in surface.wgsl.
 #include "common/frame.wgsl"
@@ -13,7 +13,7 @@
 struct Params {
   num_bodies: u32,
   object_id: u32,
-  flags: u32,          // bit 1: cut by the slice plane (as MeshObject.flags)
+  flags: u32,          // bit 1: cut by the slice plane, bit 2: smooth normals (as MeshObject.flags)
   num_faces: u32,      // triangles per instance
   material: vec4f,     // x = metallic, y = roughness, z = opacity
 };
@@ -23,7 +23,7 @@ struct Params {
 // Per segment: x = packed sRGB color, y = flags (bit 0 hidden, bit 1 selected, bit 2 active).
 @group(1) @binding(2) var<storage, read> segments: array<vec2u>;
 @group(1) @binding(3) var<storage, read> offsets: array<vec4f>;   // per instance (display grid)
-@group(1) @binding(4) var<storage, read> local: array<f32>;       // xyz per template vertex
+@group(1) @binding(4) var<storage, read> local: array<f32>;       // xyz per template vertex, then their normals if smooth (not normalized)
 @group(1) @binding(5) var<storage, read> vertex_body: array<u32>;
 @group(1) @binding(6) var<storage, read> triangles: array<u32>;   // 3 per template face
 // Per face of all instances: bit 0 selected, bit 1 active, bits 2..4 = edge k
@@ -56,7 +56,15 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) inst: u32) 
   let p2 = world_of(triangles[3u * t + 2u], inst);
   let s = segment_of(t, inst);
   let face = inst * params.num_faces + t;
-  return surface_vertex(p0, p1, p2, corner, face, s, segments[s], face_info[face]);
+  var out = surface_vertex(p0, p1, p2, corner, face, s, segments[s], face_info[face]);
+  if ((params.flags & 4u) != 0u) {
+    let k = arrayLength(&local) / 2u + 3u * triangles[vid];
+    let n = vec3f(local[k], local[k + 1u], local[k + 2u]);
+    if (dot(n, n) > 1e-30) {
+      out.normal = quat_rotate(poses[2u * s + 1u], normalize(n));
+    }
+  }
+  return out;
 }
 
 @vertex
