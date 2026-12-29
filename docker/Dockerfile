@@ -17,6 +17,7 @@ COPY web/package.json web/package-lock.json web/
 RUN cd web && npm ci --no-audit --no-fund
 COPY web web
 COPY shaders shaders
+COPY src/rillfacet/colormap_data.inc src/rillfacet/
 RUN cd web && npm run build
 
 FROM ${BASE} AS toolchain
