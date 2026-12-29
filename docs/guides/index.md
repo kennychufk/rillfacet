@@ -5,9 +5,8 @@ order: 20
 
 # Guides
 
-```{image} ../_static/how-it-fits.svg
+```{diagram} how-it-fits
 :alt: Your arrays go into a Scene. NativeBackend draws it in a Viewer, giving a window, .png or .mp4. StreamBackend serves a live page through a VizServer. Recorder keeps every update, for .html, .rfclip or a saved replay. RasterRenderer and the other renderers give camera images.
-:width: 100%
 ```
 
 You describe *what* to show once, as a `Scene`. *Backends* decide where it goes,

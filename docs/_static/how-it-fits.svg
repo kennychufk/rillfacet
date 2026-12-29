@@ -1,10 +1,19 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 330" font-family="Inter, system-ui, sans-serif" font-size="15">
+<svg xmlns="http://www.w3.org/2000/svg" id="how-it-fits" viewBox="0 0 860 330" font-family="Inter, system-ui, sans-serif" font-size="15">
 <title>Your arrays go into a Scene. Its backends turn it into a window or pictures, a live page in the browser, a recording that becomes a web page or a replay, or camera images.</title>
 <style>
-.box{fill:#f3f6fa;stroke:#8a98ab;stroke-width:1.4}.main{fill:#2a6fbb;stroke:none}.t{fill:#1f2937}.s{fill:#5b6675;font-size:13px}.w{fill:#fff}.ws{fill:#dbe8f7;font-size:13px}.l{stroke:#8a98ab;stroke-width:1.6;fill:none;marker-end:url(#a)}
-@media (prefers-color-scheme: dark){.box{fill:#262a31;stroke:#5d6878}.t{fill:#e5e9f0}.s{fill:#a3adba}.l{stroke:#7b8797}}
+/* In a page the colors come from docs.css. Opened by itself, the file is its own root and brings them. */
+svg:root{--diagram-ink:#1f2937;--diagram-soft:#5b6675;--diagram-box:#f3f6fa;--diagram-line:#8a98ab}
+@media (prefers-color-scheme:dark){svg:root{--diagram-ink:#e5e9f0;--diagram-soft:#a3adba;--diagram-box:#262a31;--diagram-line:#7b8797;background:#131416}}
+#how-it-fits .box{fill:var(--diagram-box);stroke:var(--diagram-line);stroke-width:1.4}
+#how-it-fits .main{fill:#2a6fbb}
+#how-it-fits .t{fill:var(--diagram-ink)}
+#how-it-fits .s{fill:var(--diagram-soft);font-size:13px}
+#how-it-fits .w{fill:#fff}
+#how-it-fits .ws{fill:#dbe8f7;font-size:13px}
+#how-it-fits .l{stroke:var(--diagram-line);stroke-width:1.6;fill:none;marker-end:url(#how-it-fits-arrow)}
+#how-it-fits-arrow path{fill:var(--diagram-line)}
 </style>
-<defs><marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 8 4 0 8z" fill="#8a98ab"/></marker></defs>
+<defs><marker id="how-it-fits-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 8 4 0 8z"/></marker></defs>
 <rect class="box" x="10" y="125" width="150" height="80" rx="10"/><text class="t" x="85" y="160" text-anchor="middle">your arrays</text><text class="s" x="85" y="182" text-anchor="middle">numpy, torch</text>
 <rect class="main" x="220" y="115" width="150" height="100" rx="10"/><text class="w" x="295" y="158" text-anchor="middle" font-weight="600">Scene</text><text class="ws" x="295" y="181" text-anchor="middle">objects and poses</text>
 <g><rect class="box" x="440" y="10" width="170" height="62" rx="10"/><text class="t" x="525" y="36" text-anchor="middle">NativeBackend</text><text class="s" x="525" y="57" text-anchor="middle">draws in a Viewer</text>

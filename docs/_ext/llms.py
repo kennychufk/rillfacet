@@ -27,6 +27,8 @@ def markdown(path):
         name, arg, body = m[2], m[3].strip(), m[4]
         if name in SUFFIX:
             return f"[{name}: {_options(body)['alt']}]({url(f'{arg}.{SUFFIX[name]}')})"
+        if name == "diagram":
+            return f"[diagram: {_options(body)['alt']}]"
         if name == "literalinclude":
             code = (path.parent / arg).read_text("utf-8")
             return f"```{_options(body).get('language', '')}\n{code}```"

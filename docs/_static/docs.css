@@ -4,6 +4,12 @@
 .media video { background: #1d1e21; }
 .media-caption { margin-top: 0.4rem; font-size: 0.875rem; color: var(--color-foreground-secondary); }
 .media-caption p { margin: 0; }
+/* Diagrams (docs/_static/*.svg) are part of the page, so they follow its light and dark theme. */
+.media svg {
+  display: block; width: 100%; height: auto;
+  --diagram-ink: var(--color-foreground-primary); --diagram-soft: var(--color-foreground-secondary);
+  --diagram-box: var(--color-background-secondary); --diagram-line: var(--color-foreground-muted);
+}
 /* The logo is wide: give it the sidebar's width. */
 .sidebar-logo { max-width: 85%; }
 /* Pictures on the gallery's cards share one shape. */

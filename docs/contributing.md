@@ -47,8 +47,18 @@ An optional caption.
 ```
 ````
 
-`clip` is a 3D view, `picture` a picture, `video` a video. Diagrams are
-hand-written SVG in `docs/_static/`.
+`clip` is a 3D view, `picture` a picture, `video` a video.
+
+`diagram` shows a hand-written SVG from `docs/_static/`, which is committed. It
+becomes part of the page, so that it follows the light and dark theme. Therefore:
+
+- Use the colors `var(--diagram-ink)`, `--diagram-soft` (small text),
+  `--diagram-box` and `--diagram-line`; fixed colors only where they are readable
+  on both backgrounds.
+- Give the `<svg>` an `id`, start every style rule with it, and put it into the
+  names of markers: they share one page with everything else.
+
+`how-it-fits.svg` is an example.
 
 Every one is made by an example, so that readers can make it too:
 
