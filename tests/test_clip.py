@@ -3,13 +3,22 @@
     PYTHONPATH=python python -m pytest tests -q
 """
 
+import base64
+import re
+
 import numpy as np
 import pytest
 
 from rillfacet.scene_api import Material, Scene, box_mesh, segment_palette
-from rillfacet.web.clip import read_clip, write_clip
+from rillfacet.web.clip import embed_dir, read_clip, write_clip, write_html
 from rillfacet.web.record import Recorder
 from rillfacet.web.replay import CHUNK_TICKS, decode_chunk
+
+try:
+    embed_dir()
+    needs_embed = pytest.mark.skipif(False, reason="")
+except FileNotFoundError as e:
+    needs_embed = pytest.mark.skip(reason=str(e))
 
 
 def record(steps=300):
@@ -116,3 +125,51 @@ def test_deforming_clip_is_thinned_and_has_its_range(tmp_path):
     assert tracks["values"][1]["quant"]["bits"] == 12
     lo, hi = msg["replay"]["scene"]["objects"][0]["attrs"]["quantity"]["range"]
     assert (round(lo, 2), round(hi, 2)) == (-1, 1)
+
+
+def page_clip(path):
+    """The clip inside a page of write_html, as read_clip reads it."""
+    data = re.search(r'src="data:[^,]*,([^"]*)"', path.read_text("utf-8"))[1]
+    clip = path.with_suffix(".rfclip")
+    clip.write_bytes(base64.b64decode(data))
+    return read_clip(clip)
+
+
+def test_a_scene_is_a_still_clip(tmp_path):
+    sc = Scene()
+    v, t = box_mesh([[0, 0, 0]], [[1, 1, 1]])
+    sc.deformable_mesh("box", v, t)
+    rp = read_clip(write_clip(tmp_path / "a.rfclip", sc))["replay"]
+    assert rp["duration"] == 0
+    assert [o["name"] for o in rp["scene"]["objects"]] == ["box"]
+
+
+def test_a_recording_needs_its_tick_duration(tmp_path):
+    rec, _ = record(3)
+    with pytest.raises(ValueError, match="tick_seconds"):
+        write_clip(tmp_path / "a.rfclip", rec)
+
+
+@needs_embed
+def test_html_is_one_file_with_the_clip_inside(tmp_path):
+    rec, _ = record(5)
+    p = write_html(tmp_path / "a.html", rec, tick_seconds=0.02,
+                   title="Push & slide", caption="<b>two</b> boxes")
+    text = p.read_text("utf-8")
+    assert page_clip(p)["replay"]["duration"] == 5
+    assert "<h1>Push &amp; slide</h1>" in text and "<b>two" not in text
+    # Nothing is loaded from elsewhere, and the script ends where it should.
+    assert not re.search(r'(src|href)="(?!data:)', text)
+    assert text.count("</script>") == 2
+
+
+@needs_embed
+def test_html_of_a_clip_file_keeps_its_bytes(tmp_path):
+    rec, _ = record(5)
+    clip = write_clip(tmp_path / "a.rfclip", rec, tick_seconds=0.02)
+    before = clip.read_bytes()
+    p = write_html(tmp_path / "b.html", clip)
+    page_clip(p)
+    assert p.with_suffix(".rfclip").read_bytes() == before
+    with pytest.raises(ValueError, match="theme"):
+        write_html(tmp_path / "c.html", clip, theme="blue")

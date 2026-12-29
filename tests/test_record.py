@@ -310,3 +310,15 @@ def test_recorder_copies_cuda_vertices():
     np.testing.assert_array_equal(rec.tracks[("m", "vertices")][1], want)
     np.testing.assert_array_equal(rec.tracks[("m", "values")][1],
                                   np.stack(want)[1:, ..., 0])
+
+
+def test_a_changing_number_of_points_says_what_to_do():
+    from rillfacet.scene_api import Scene
+    sc, rec = Scene(), Recorder()
+    contacts = sc.points("contacts", np.zeros((3, 3)), (1, 0, 0), 0.1)
+    sc.add_backend(rec)
+    rec.start(sc)
+    with pytest.raises(ValueError, match=r"'contacts' points: shape changed from \(3, 3\) to \(2, 3\).*NaN"):
+        contacts.set_points(np.zeros((2, 3)))
+    contacts.set_points([[0, 0, 0], [1, 0, 0], [np.nan] * 3])
+    assert rec.finish().track("contacts", "points")[1].shape == (2, 3, 3)

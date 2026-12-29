@@ -32,10 +32,12 @@ const HALO_PX = 2.0;
 const HIDDEN_ALPHA = 0.3;
 const MIN_PX = 4.0;
 
-export async function loadFont(base: string): Promise<{ info: FontInfo; image: ImageBitmap }> {
+export interface FontUrls { info: string; image: string }
+
+export async function loadFont(base: string, urls: FontUrls = { info: `${base}font/label.json`, image: `${base}font/label.png` }): Promise<{ info: FontInfo; image: ImageBitmap }> {
   const [info, blob] = await Promise.all([
-    fetch(`${base}font/label.json`).then((r) => r.json()),
-    fetch(`${base}font/label.png`).then((r) => r.blob()),
+    fetch(urls.info).then((r) => r.json()),
+    fetch(urls.image).then((r) => r.blob()),
   ]);
   const image = await createImageBitmap(blob, { colorSpaceConversion: "none", premultiplyAlpha: "none" });
   return { info, image };

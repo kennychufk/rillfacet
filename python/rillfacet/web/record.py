@@ -80,12 +80,14 @@ class _Track:
         self._shape = None
 
     def append(self, t: int, x) -> None:
+        shape = tuple(np.shape(x))
+        if self._shape is None:
+            self._shape = shape
+        elif shape != self._shape:
+            raise ValueError(f"shape changed from {self._shape} to {shape} "
+                             "during a recording")
         if hasattr(x, "is_cuda") and x.is_cuda:
             import torch
-            if self._shape is None:
-                self._shape = tuple(x.shape)
-            elif tuple(x.shape) != self._shape:
-                raise ValueError("record track: shape changed mid-record")
             i = self._ngpu % _CHUNK
             if i == 0:
                 self._chunks.append(torch.empty((_CHUNK, *self._shape),
@@ -181,7 +183,12 @@ class Recorder(Backend):
         tr = self._tracks.get((obj, field))
         if tr is None:
             tr = self._tracks[(obj, field)] = _Track()
-        tr.append(self.t, x)
+        try:
+            tr.append(self.t, x)
+        except ValueError as e:
+            raise ValueError(f"Recorder: {obj!r} {field}: {e}. Keep the count "
+                             "fixed: NaN points are not drawn, and a path can "
+                             "repeat its last point") from None
 
     # -- Backend ------------------------------------------------------------
 

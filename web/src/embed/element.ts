@@ -17,7 +17,7 @@ import { GLRenderer } from "../gl/renderer";
 import { LegendView } from "../legend";
 import { Camera } from "../math";
 import { type Replay } from "../replay";
-import { type FontInfo, loadFont } from "../text";
+import { type FontInfo, type FontUrls, loadFont } from "../text";
 import { loadClip } from "./clip";
 import { Orbit } from "./orbit";
 
@@ -31,8 +31,10 @@ const PLAY = icon("M4 2.5v11l9-5.5z"), PAUSE = icon("M4 3h3v10H4zM9 3h3v10H9z");
 const FULL = icon("M2 2h5v2H4v3H2zM9 2h5v5h-2V4H9zM2 9h2v3h3v2H2zM12 9h2v5H9v-2h3z");
 const EXIT = icon("M5 2h2v5H2V5h3zM9 2h2v3h3v2H9zM2 9h5v5H5v-3H2zM9 9h5v2h-3v3H9z");
 
+// The label font is next to this script, unless the page says where: a single-file
+// page (write_html in python/rillfacet/web/clip.py) has it as data URLs.
 let font: Promise<{ info: FontInfo; image: ImageBitmap }> | null = null;
-const sharedFont = () => (font ??= loadFont(import.meta.url.replace(/[^/]*$/, "")));
+const sharedFont = () => (font ??= loadFont(import.meta.url.replace(/[^/]*$/, ""), (globalThis as { rillfacetFont?: FontUrls }).rillfacetFont));
 
 // Is the page dark behind `el`? The first opaque background decides.
 function pageIsDark(el: Element): boolean {
@@ -221,7 +223,8 @@ export class ClipElement extends HTMLElement {
         this.applyState();
         this.resetView(false);
       }
-      if (!this.userPaused) this.setPlaying(true);
+      this.stage.classList.toggle("still", this.duration === 0); // nothing to play
+      if (!this.userPaused && this.duration > 0) this.setPlaying(true);
       this.redraw();
       this.dispatchEvent(new Event("ready"));
       void sharedFont().then(({ info, image }) => {
