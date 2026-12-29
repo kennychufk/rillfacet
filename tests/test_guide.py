@@ -41,7 +41,7 @@ def test_example_writes_its_files(name, tmp_path):
     package = str(pathlib.Path(viz.__file__).resolve().parent.parent)
     code = f"import sys, runpy; sys.path.insert(0, {package!r}); sys.argv[1:] = {args!r}; " \
            f"runpy.run_module('rillfacet.examples.{name}', run_name='__main__')"
-    r = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, capture_output=True, text=True, timeout=120)
+    r = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, capture_output=True, text=True, timeout=600)  # software Vulkan on a CI runner is slow
     assert r.returncode == 0, r.stderr
     assert "WebGPU error" not in r.stdout + r.stderr
     for f in WRITES[name]:
