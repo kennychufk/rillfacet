@@ -2,7 +2,11 @@
 #include "frame.glsl"
 
 in vec3 v_world;
+#ifdef MESH
+in vec3 v_normal;
+#else
 flat in vec3 v_normal;
+#endif
 flat in vec3 v_color;
 flat in uvec4 v_ids;
 layout(location = 0) out vec4 normal;

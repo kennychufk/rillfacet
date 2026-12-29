@@ -68,7 +68,11 @@ def apply_display(v, disp):
     for name, d in disp.get("objects", {}).items():
         st = v.scene.get(name)
         for k, val in d.items():
-            setattr(st, k, val)
+            if k == "colored":
+                st.color_source = (rillfacet.ColorSource.Quantity if val
+                                   else rillfacet.ColorSource.Uniform)
+            else:
+                setattr(st, k, val)
     if "shading" in disp:
         s.shading = getattr(rillfacet.Shading, disp["shading"].capitalize())
     v.camera.ortho = bool(disp.get("ortho", False))
@@ -83,11 +87,14 @@ def apply_display(v, disp):
                 v.selection.toggle(oid, idx)
 
 
-def native(snapshot, record, tick, size, eye, target, out, disp):
+def native(record, tick, size, eye, target, out, disp):
     import rillfacet
     from rillfacet.scene_api import NativeBackend, Scene
-    from rillfacet.web.replay import build_scene, set_state
+    from rillfacet.web.replay import ReplayData, build_scene, set_state
 
+    # Quantities without a range span the whole recording, as on the web.
+    snapshot = ReplayData({}, record, {}, source="eval", name="",
+                          tick_seconds=1).snapshot
     v = rillfacet.Viewer(headless=True, width=size[0], height=size[1])
     scene = Scene(NativeBackend(v))
     build_scene(scene, snapshot)
@@ -143,7 +150,7 @@ def main():
     os.makedirs(args.out, exist_ok=True)
     n_png = os.path.join(args.out, "native.png")
     w_png = os.path.join(args.out, "web.png")
-    native(rec.snapshot, rec, args.tick, args.size, eye, target, n_png,
+    native(rec, args.tick, args.size, eye, target, n_png,
            args.display)
     web(args.evals, args.rid, args.tick, args.size, eye, target, w_png,
         args.port, args.display)

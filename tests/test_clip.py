@@ -88,3 +88,31 @@ def test_segment_palette_is_the_native_default():
     m.set_segments((12 * np.arange(6)).astype(np.uint32), list("abcde"))
     native = np.array([tuple(m.segment_color(k)) for k in range(5)])
     np.testing.assert_allclose(segment_palette(5), native, atol=1e-5)
+
+
+def test_deforming_clip_is_thinned_and_has_its_range(tmp_path):
+    from rillfacet.scene_api import Quantity
+    from rillfacet.web.record import decode_sample_chunk
+    s, r = Scene(), Recorder()
+    u = np.linspace(0, 1, 50)
+    rope = s.curves("rope", np.stack([u, 0 * u, 0 * u], 1),
+                    quantity=Quantity("height", unit="m"))
+    s.add_backend(r)
+    r.start(s)
+    for k in range(1, 102):
+        r.tick(k)
+        z = np.sin(6 * u + 0.05 * k)
+        rope.set_vertices(np.stack([u, 0 * u, z], 1), z)
+    msg = read_clip(write_clip(tmp_path / "a.rfclip", r.finish(), tick_seconds=0.01))
+    tracks = {t["field"]: (i, t) for i, t in enumerate(msg["replay"]["tracks"])}
+    i, t = tracks["vertices"]                        # 100 Hz -> 25 Hz, and the last
+    assert t["t"].tolist() == [*range(0, 101, 4), 101]
+    q = t["quant"]
+    assert (list(q["shape"]), q["bits"], q["chunks"]) == ([1, 50, 3], 14, 1)
+    c = next(c for c in msg["chunks"] if c["track"] == i)
+    x = decode_sample_chunk(c["data"], c["count"], c["shape"]) / (2**14 - 1.0)
+    x = x * q["span"] + q["lo"]
+    np.testing.assert_allclose(x[-1, 0, :, 2], np.sin(6 * u + 5.05), atol=2e-4)
+    assert tracks["values"][1]["quant"]["bits"] == 12
+    lo, hi = msg["replay"]["scene"]["objects"][0]["attrs"]["quantity"]["range"]
+    assert (round(lo, 2), round(hi, 2)) == (-1, 1)

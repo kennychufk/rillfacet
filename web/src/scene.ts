@@ -7,14 +7,19 @@
 // native viewer's (geometry.ts); flags are those of shaders/mesh.wgsl.
 import { type Arr } from "./protocol";
 import { defaultSettings, type Overlay, packColor, rulers, type SceneObject, sceneLabels } from "./frame";
-import { BoxGeo, type Geo, PointsGeoImpl, RigidGeo } from "./geometry";
+import { COLORMAPS, colormapIndex } from "./colormaps";
+import { BoxGeo, CurveGeo, type Geo, PointsGeoImpl, quantityLabel, RigidGeo, SurfaceGeo, type Values } from "./geometry";
 import { Camera, type Vec3 } from "./math";
 import { type ElementRef, GROUND_ID, type IdPixel, PickMode } from "./selection";
 import { formatLength, type Label, type TextLayout } from "./text";
 
 // Per-object display (Structure::visible / opacity / sliced, QuantityStructure::metallic / roughness).
-export interface ObjectDisplay { visible: boolean; opacity: number; sliced: boolean; metallic: number; roughness: number }
-const defaultDisplay = (): ObjectDisplay => ({ visible: true, opacity: 1, sliced: true, metallic: 0, roughness: 0.45 });
+// Objects with a quantity: colored by it, and by which colormap ("": its own).
+export interface ObjectDisplay {
+  visible: boolean; opacity: number; sliced: boolean; metallic: number; roughness: number; colored: boolean; colormap: string;
+}
+const defaultDisplay = (): ObjectDisplay =>
+  ({ visible: true, opacity: 1, sliced: true, metallic: 0, roughness: 0.45, colored: true, colormap: "" });
 
 // Selection flags of one object (Renderer::sync's MeshSelection).
 interface ObjectSelection { faces: number[]; segments: number[]; activeFace: number; activeSegment: number }
@@ -36,19 +41,41 @@ export interface RigidObject<G = unknown> extends Drawn<G> {
   colorVersion: number;
 }
 
-// Boxes, or a point cloud (drawn as a box per point).
 export interface BoxObject<G = unknown> extends Drawn<G> {
   kind: "boxes";
   obj: SceneObject;
-  geo: BoxGeo; // what is drawn
-  points: PointsGeoImpl | null; // what is picked for a point cloud
+  geo: BoxGeo;
   colors: Uint32Array; // packed, per box
   version: number;
 }
 
+// Objects of one color (sRGB), or colored by geo.values.
+interface Colored { color: [number, number, number] }
+
+export interface MeshObject<G = unknown> extends Drawn<G>, Colored { kind: "mesh"; geo: SurfaceGeo; version: number }
+
+// Point clouds and curve networks: opaque, without shadows or wires, as native.
+export interface PointsObject<G = unknown> extends Drawn<G>, Colored { kind: "points"; geo: PointsGeoImpl; obj: SceneObject }
+export interface CurvesObject<G = unknown> extends Drawn<G>, Colored { kind: "curves"; geo: CurveGeo }
+
 export interface LabelSet { kind: "labels"; name: string; obj: SceneObject; values: Float32Array | null }
 
-export abstract class SceneRenderer<R = unknown, B = unknown> {
+// What a renderer keeps on the GPU per kind of object.
+export interface GpuKinds { rigid: unknown; boxes: unknown; mesh: unknown; points: unknown; curves: unknown }
+export type Surface<G extends GpuKinds> = RigidObject<G["rigid"]> | BoxObject<G["boxes"]> | MeshObject<G["mesh"]>;
+export type Items<G extends GpuKinds> = PointsObject<G["points"]> | CurvesObject<G["curves"]>;
+export type DrawnObject<G extends GpuKinds> = Surface<G> | Items<G>;
+
+export const isItems = <G extends GpuKinds>(o: DrawnObject<G>): o is Items<G> => o.kind === "points" || o.kind === "curves";
+
+// How the shaders color an object (color_mode in mesh, points and curves.wgsl):
+// 0 its color, 2 the values per vertex, 3 per face or edge, through colormap
+// `row` over `range`.
+export interface Coloring { mode: 0 | 2 | 3; row: number; range: [number, number] }
+
+export interface Legend { title: string; colormap: string; range: [number, number] }
+
+export abstract class SceneRenderer<G extends GpuKinds = GpuKinds> {
   abstract readonly backend: "WebGPU" | "WebGL2";
   camera = new Camera();
   settings = defaultSettings();
@@ -56,7 +83,7 @@ export abstract class SceneRenderer<R = unknown, B = unknown> {
   // Per scene object, by name (kept across scenes, like a viewer's settings).
   display = new Map<string, ObjectDisplay>();
   overlay: Overlay = { lines: [], labels: [] };
-  protected objects = new Map<string, RigidObject<R> | BoxObject<B> | LabelSet>();
+  protected objects = new Map<string, DrawnObject<G> | LabelSet>();
   protected size: [number, number] = [0, 0];
   protected layout: TextLayout | null = null; // null: no labels
   // The scene's display defaults per object (attrs.display: visible,
@@ -72,16 +99,21 @@ export abstract class SceneRenderer<R = unknown, B = unknown> {
 
   // -- what a renderer implements -------------------------------------------
 
-  protected abstract newRigid(geo: RigidGeo): R;
-  protected abstract newBoxes(): B;
-  protected abstract uploadPoses(o: RigidObject<R>): void;
-  protected abstract uploadBoxes(o: BoxObject<B>): void; // may change the number of boxes
+  protected abstract newRigid(geo: RigidGeo): G["rigid"];
+  protected abstract newBoxes(): G["boxes"];
+  protected abstract newMesh(geo: SurfaceGeo): G["mesh"];
+  protected abstract newPoints(): G["points"];
+  protected abstract newCurves(): G["curves"];
+  protected abstract uploadPoses(o: RigidObject<G["rigid"]>): void;
+  protected abstract uploadBoxes(o: BoxObject<G["boxes"]>): void; // may change the number of boxes
+  protected abstract uploadMesh(o: MeshObject<G["mesh"]>, vertices: boolean, values: boolean): void; // what changed
+  protected abstract uploadItems(o: Items<G>): void; // all of it; may change their number
   // Per segment: packed color, flags (bit 0 hidden, bit 1 selected, bit 2 active).
-  protected abstract uploadSegments(o: RigidObject<R> | BoxObject<B>, segments: Uint32Array): void;
+  protected abstract uploadSegments(o: Surface<G>, segments: Uint32Array): void;
   // Per face: bit 0 selected, bit 1 active, bits 2..4 = edge k is flat and
   // hidden in wireframes, bit 5 hidden (a box of an env not shown).
-  protected abstract uploadFaces(o: RigidObject<R> | BoxObject<B>, faces: Uint32Array): void;
-  protected abstract free(o: RigidObject<R> | BoxObject<B>): void;
+  protected abstract uploadFaces(o: Surface<G>, faces: Uint32Array): void;
+  protected abstract free(o: DrawnObject<G>): void;
   abstract render(): void;
   // Prepass id pixels of the last frame in a rectangle (device pixels from
   // the top left, clipped to the canvas), row-major; pixels outside are empty.
@@ -100,7 +132,9 @@ export abstract class SceneRenderer<R = unknown, B = unknown> {
       if (o.attrs?.display) this.displayDefaults.set(o.name, o.attrs.display);
       else this.displayDefaults.delete(o.name);
       if (o.kind === "rigid_mesh") this.addRigid(o);
-      else if (o.kind === "boxes" || o.kind === "points") this.addBoxes(o);
+      else if (o.kind === "boxes") this.addBoxes(o);
+      else if (o.kind === "mesh") this.addMesh(o);
+      else if (o.kind === "points" || o.kind === "curves" || o.kind === "polyline") this.addItems(o);
       else if (o.kind === "labels") {
         const v = o.arrays.values?.data;
         this.objects.set(o.name, { kind: "labels", name: o.name, obj: o, values: v ? Float32Array.from(v) : null });
@@ -112,7 +146,7 @@ export abstract class SceneRenderer<R = unknown, B = unknown> {
     const id = this.nextId++;
     const geo = new RigidGeo(o.name, id, o);
     const S = geo.numSegments;
-    const r: RigidObject<R> = {
+    const r: RigidObject<G["rigid"]> = {
       kind: "rigid", name: o.name, id, geo, gpu: this.newRigid(geo), poseData: new Float32Array(8 * S), poseVersion: 0,
       colors: new Uint32Array(S), colorVersion: 0, segmentKey: "", faceKey: "",
     };
@@ -125,13 +159,72 @@ export abstract class SceneRenderer<R = unknown, B = unknown> {
 
   private addBoxes(o: SceneObject) {
     const id = this.nextId++;
-    const b: BoxObject<B> = {
+    const b: BoxObject<G["boxes"]> = {
       kind: "boxes", name: o.name, id, obj: { ...o, arrays: { ...o.arrays } }, gpu: this.newBoxes(), geo: new BoxGeo(o.name, id),
-      points: o.kind === "points" ? new PointsGeoImpl(o.name, id) : null,
       colors: new Uint32Array(0), version: 0, segmentKey: "", faceKey: "",
     };
     this.objects.set(o.name, b);
     this.fillBoxes(b);
+  }
+
+  private addMesh(o: SceneObject) {
+    const id = this.nextId++;
+    const geo = new SurfaceGeo(o.name, id, o);
+    geo.values = o.attrs.quantity && { info: o.attrs.quantity, data: null };
+    const m: MeshObject<G["mesh"]> = {
+      kind: "mesh", name: o.name, id, geo, gpu: this.newMesh(geo), color: o.attrs.color, version: 0,
+      segmentKey: "", faceKey: "",
+    };
+    this.objects.set(o.name, m);
+    this.setMesh(m, o.arrays);
+  }
+
+  private setMesh(m: MeshObject<G["mesh"]>, { vertices, values }: Record<string, Arr>) {
+    if (vertices) {
+      m.geo.setVertices(vertices.data);
+      m.version++;
+    }
+    const valued = !!values && this.setValues(m, values);
+    if (vertices || valued) this.uploadMesh(m, !!vertices, valued);
+  }
+
+  private setValues({ geo }: { geo: { values: Values | null } }, values: Arr): boolean {
+    if (!geo.values) return false;
+    geo.values.data = Float32Array.from(values.data as ArrayLike<number>);
+    return true;
+  }
+
+  private addItems(o: SceneObject) {
+    const id = this.nextId++;
+    const rest = { name: o.name, id, color: o.attrs.color, segmentKey: "", faceKey: "" };
+    const items: Items<G> = o.kind === "points"
+      ? { kind: "points", geo: new PointsGeoImpl(o.name, id), obj: { ...o, arrays: { ...o.arrays } }, gpu: this.newPoints(), ...rest }
+      : { kind: "curves", geo: new CurveGeo(o.name, id, o), gpu: this.newCurves(), ...rest };
+    if (items.kind === "points") items.geo.defaultRadius = o.attrs.radius;
+    items.geo.values = o.attrs.quantity && { info: o.attrs.quantity, data: null };
+    this.objects.set(o.name, items);
+    this.setItems(items, o.arrays);
+  }
+
+  // New state of points or curves (none: only which are shown changed).
+  private setItems(o: Items<G>, fields: Record<string, Arr>) {
+    const { points, vertices, radii, values } = fields;
+    if (o.kind === "points") {
+      const g = o.geo;
+      if (points) {
+        g.points = Float32Array.from(points.data as ArrayLike<number>);
+        g.radii = radii ? Float32Array.from(radii.data as ArrayLike<number>) : null;
+      }
+      g.hidden = new Uint8Array(g.count);
+      if (this.isolated >= 0)
+        for (let i = 0; i < g.count; i++) g.hidden[i] = this.envOf(g.points[3 * i], g.points[3 * i + 1]) === this.isolated ? 0 : 1;
+    } else {
+      const g = o.geo, v = vertices ?? points;
+      if (v) g.setNodes(v.data);
+      g.isolated = this.isolatedInstance(g.instances, g.nodes);
+    }
+    if (values) this.setValues(o, values);
+    this.uploadItems(o);
   }
 
   // Dynamic state of one frame: {object: {field: array}}.
@@ -144,6 +237,10 @@ export abstract class SceneRenderer<R = unknown, B = unknown> {
         if (fields.segment_colors) this.setColors(o, fields.segment_colors);
       } else if (o.kind === "labels") {
         if (fields.values) o.values = Float32Array.from(fields.values.data as ArrayLike<number>);
+      } else if (o.kind === "mesh") {
+        this.setMesh(o, fields);
+      } else if (isItems(o)) {
+        this.setItems(o, fields);
       } else {
         Object.assign(o.obj.arrays, fields);
         this.fillBoxes(o);
@@ -151,7 +248,7 @@ export abstract class SceneRenderer<R = unknown, B = unknown> {
     }
   }
 
-  private setPoses(r: RigidObject<R>, p: Arr) {
+  private setPoses(r: RigidObject<G["rigid"]>, p: Arr) {
     const d = r.poseData, S = r.geo.numSegments;
     for (let s = 0; s < S; s++) {
       for (let k = 0; k < 3; k++) d[8 * s + k] = p.data[7 * s + k];
@@ -162,41 +259,23 @@ export abstract class SceneRenderer<R = unknown, B = unknown> {
     this.uploadPoses(r);
   }
 
-  private setColors(r: RigidObject<R>, colors: Arr) {
+  private setColors(r: RigidObject<G["rigid"]>, colors: Arr) {
     const c = colors.data;
     for (let s = 0; s < r.colors.length; s++) r.colors[s] = packColor(c[3 * s], c[3 * s + 1], c[3 * s + 2]);
     r.colorVersion++;
   }
 
-  // Boxes (or a box per point) from the object's arrays; boxes of envs not
-  // shown stay (numbering as native) but are flagged hidden.
-  private fillBoxes(b: BoxObject<B>) {
+  // Boxes from the object's arrays; boxes of envs not shown stay (numbering
+  // as native) but are flagged hidden.
+  private fillBoxes(b: BoxObject<G["boxes"]>) {
     const { attrs, arrays } = b.obj;
-    let lo: ArrayLike<number>, hi: ArrayLike<number>;
-    if (b.points) {
-      const p = arrays.points.data, r = arrays.radii?.data;
-      const l = new Float32Array(p.length), h = new Float32Array(p.length);
-      for (let i = 0; i < p.length; i++) {
-        const rad = r ? r[Math.floor(i / 3)] : attrs.radius;
-        l[i] = p[i] - rad;
-        h[i] = p[i] + rad;
-      }
-      lo = l;
-      hi = h;
-      b.points.points = Float32Array.from(p as ArrayLike<number>);
-      b.points.radii = r ? Float32Array.from(r as ArrayLike<number>) : null;
-      b.points.defaultRadius = attrs.radius;
-    } else {
-      lo = arrays.lo.data;
-      hi = arrays.hi.data;
-    }
+    const lo = arrays.lo.data, hi = arrays.hi.data;
     const n = lo.length / 3;
     const hidden = new Uint8Array(n);
     if (this.isolated >= 0)
       for (let i = 0; i < n; i++)
         hidden[i] = this.envOf(0.5 * (lo[3 * i] + hi[3 * i]), 0.5 * (lo[3 * i + 1] + hi[3 * i + 1])) !== this.isolated ? 1 : 0;
     b.geo.set(lo, hi, hidden);
-    if (b.points) b.points.hidden = hidden;
     const c = arrays.colors?.data, base = attrs.color as number[];
     b.colors = new Uint32Array(n);
     for (let i = 0; i < n; i++)
@@ -205,13 +284,22 @@ export abstract class SceneRenderer<R = unknown, B = unknown> {
     this.uploadBoxes(b);
   }
 
+  // Which instance of an object is shown alone (-1: all, -2: none). One that
+  // is not made per env belongs to the env it starts in, as do points.
+  private isolatedInstance(instances: number, pos: Float32Array) {
+    if (this.isolated < 0 || instances > 1 || !pos.length) return this.isolated;
+    return this.envOf(pos[0], pos[1]) === this.isolated ? 0 : -2;
+  }
+
   // Env shown alone (-1: all).
   setIsolated(env: number) {
     if (env === this.isolated) return;
     this.isolated = env;
     for (const o of this.objects.values()) {
       if (o.kind === "rigid") o.geo.isolated = env;
+      else if (o.kind === "mesh") o.geo.isolated = this.isolatedInstance(o.geo.instances, o.geo.pos);
       else if (o.kind === "boxes") this.fillBoxes(o);
+      else if (o.kind !== "labels") this.setItems(o, {});
     }
   }
 
@@ -242,7 +330,7 @@ export abstract class SceneRenderer<R = unknown, B = unknown> {
   protected syncFlags() {
     const angle = Math.max(this.settings.flatEdgeAngle, 0);
     for (const o of this.objects.values()) {
-      if (o.kind === "labels") continue;
+      if (o.kind === "labels" || isItems(o)) continue;
       const sel = this.selection.get(o.id);
       const segmentKey = `${this.selectionVersion}/${this.hiddenVersion}/${this.isolated}/${o.kind === "rigid" ? o.colorVersion : 0}`;
       if (segmentKey !== o.segmentKey) {
@@ -256,26 +344,68 @@ export abstract class SceneRenderer<R = unknown, B = unknown> {
         if (sel && sel.activeSegment >= 0 && sel.activeSegment < S) segs[2 * sel.activeSegment + 1] |= 4;
         this.uploadSegments(o, segs);
       }
-      const faceKey = `${this.selectionVersion}/${angle}/${o.kind === "boxes" ? o.version : 0}`;
+      // The flat edges of a deforming mesh change as it moves.
+      const faceKey = `${this.selectionVersion}/${angle}/${o.kind === "boxes" || (o.kind === "mesh" && angle > 0) ? o.version : 0}`;
       if (faceKey !== o.faceKey) {
         o.faceKey = faceKey;
         const n = o.geo.numFaces, info = new Uint32Array(n);
-        const pickable = o.kind === "rigid" || !o.points; // a point cloud has no faces to select
-        if (angle > 0 && pickable) {
+        if (angle > 0) {
           const flat = o.geo.flatMask(angle);
           for (let f = 0; f < n; f++) info[f] = flat[f % flat.length] << 2; // rigid: one instance's
         }
         if (o.kind === "boxes") for (let f = 0; f < n; f++) if (o.geo.hidden[Math.floor(f / 12)]) info[f] |= 32;
-        if (pickable) {
-          for (const f of sel?.faces ?? []) if (f < n) info[f] |= 1;
-          if (sel && sel.activeFace >= 0 && sel.activeFace < n) info[sel.activeFace] |= 2;
-        }
+        for (const f of sel?.faces ?? []) if (f < n) info[f] |= 1;
+        if (sel && sel.activeFace >= 0 && sel.activeFace < n) info[sel.activeFace] |= 2;
         this.uploadFaces(o, info);
       }
     }
   }
 
+  // Points and curves are selected as a whole in Body mode.
+  protected wholeSelected(o: Items<G>): boolean {
+    return !!this.selection.get(o.id)?.segments.length;
+  }
+
+  protected coloring(o: MeshObject | PointsObject | CurvesObject): Coloring {
+    const v = o.geo.values, d = this.displayOf(o.name);
+    if (!v?.data || !d.colored) return { mode: 0, row: 0, range: [0, 1] };
+    let range = v.info.range;
+    if (!range) { // QuantityStructure::quantity_range
+      let lo = Infinity, hi = -Infinity;
+      for (const x of v.data)
+        if (Number.isFinite(x)) {
+          if (x < lo) lo = x;
+          if (x > hi) hi = x;
+        }
+      range = lo > hi ? [0, 1] : [lo, Math.max(hi, lo + 1e-6)];
+    }
+    return { mode: v.info.on === "vertex" ? 2 : 3, row: colormapIndex(d.colormap || v.info.colormap), range };
+  }
+
   // -- what the UI asks -------------------------------------------------------
+
+  // The color scales of the objects shown (alike ones once).
+  legends(): Legend[] {
+    const out = new Map<string, Legend>();
+    for (const o of this.objects.values()) {
+      if (o.kind !== "mesh" && o.kind !== "points" && o.kind !== "curves") continue;
+      const c = this.shown(o.name) ? this.coloring(o) : null;
+      if (!c?.mode) continue;
+      const label = quantityLabel(o.geo.values!.info), key = `${label}/${c.row}/${c.range}`;
+      out.set(key, { title: out.has(key) ? label : `${o.name}: ${label}`, colormap: COLORMAPS[c.row], range: c.range });
+    }
+    return [...out.values()];
+  }
+
+  kindOf(name: string) {
+    return this.objects.get(name)?.kind;
+  }
+
+  // What an object is colored by, if anything.
+  quantityOf(name: string) {
+    const o = this.objects.get(name);
+    return o && "color" in o ? o.geo.values?.info ?? null : null;
+  }
 
   // Names of the drawn (display-able) objects, in scene order.
   objectNames(): string[] {
@@ -286,8 +416,7 @@ export abstract class SceneRenderer<R = unknown, B = unknown> {
   geometries(): Geo[] {
     const out: Geo[] = [];
     for (const o of this.objects.values())
-      if (o.kind === "rigid") out.push(o.geo);
-      else if (o.kind === "boxes") out.push(o.points ?? o.geo);
+      if (o.kind !== "labels") out.push(o.geo);
     return out;
   }
 
@@ -307,38 +436,42 @@ export abstract class SceneRenderer<R = unknown, B = unknown> {
     return this.displayOf(name).visible !== false;
   }
 
-  protected transparent(name: string) {
-    return this.displayOf(name).opacity < 0.999;
+  protected transparent(o: DrawnObject<G>) {
+    return !isItems(o) && this.displayOf(o.name).opacity < 0.999;
   }
 
-  // The first rigid mesh's segment layout: instances (envs) and bodies each.
-  rigidInfo(): { name: string; id: number; instances: number; bodies: number; offsets: Float32Array; geo: RigidGeo } | null {
-    for (const o of this.objects.values())
-      if (o.kind === "rigid")
-        return { name: o.name, id: o.id, instances: o.geo.instances, bodies: o.geo.B, offsets: o.geo.offsets, geo: o.geo };
+  // The envs: instances of the first rigid mesh, or else the first other
+  // object that has some, their display offsets (`stride` floats each) and
+  // the bodies (segments) of one.
+  envInfo(): { id: number; instances: number; bodies: number; offsets: Float32Array; stride: number } | null {
+    const all = [...this.objects.values()];
+    const o = all.find((x) => x.kind === "rigid") ?? all.find((x) => x.kind === "mesh" || (x.kind === "curves" && x.geo.instances > 1));
+    if (o?.kind === "rigid") return { id: o.id, instances: o.geo.instances, bodies: o.geo.B, offsets: o.geo.offsets, stride: 4 };
+    if (o?.kind === "mesh" || o?.kind === "curves")
+      return { id: o.id, instances: o.geo.instances, bodies: o.kind === "mesh" ? 1 : 0, offsets: o.geo.offsets, stride: 3 };
     return null;
   }
 
   // Env (display grid cell) a world point belongs to: the nearest instance offset.
   envOf(x: number, y: number): number {
-    const r = this.rigidInfo();
+    const r = this.envInfo();
     if (!r) return -1;
     let best = -1, bd = Infinity;
     for (let k = 0; k < r.instances; k++) {
-      const d = (x - r.offsets[4 * k]) ** 2 + (y - r.offsets[4 * k + 1]) ** 2;
+      const d = (x - r.offsets[r.stride * k]) ** 2 + (y - r.offsets[r.stride * k + 1]) ** 2;
       if (d < bd) { bd = d; best = k; }
     }
     return best;
   }
 
-  // Exact bounds of a rigid mesh's shown bodies (its vertices, posed), cached
-  // until its poses or the shown bodies change.
-  private rigidBounds = new WeakMap<object, { key: string; box: [Vec3, Vec3] | null }>();
+  // Exact bounds of a mesh's shown bodies (rigid: its vertices, posed),
+  // cached until it moves or the shown bodies change.
+  private meshBounds = new WeakMap<object, { key: string; box: [Vec3, Vec3] | null }>();
 
-  private boundsOf(o: RigidObject<R>): [Vec3, Vec3] | null {
-    const key = `${o.poseVersion}/${this.isolated}/${this.hiddenVersion}`;
-    let c = this.rigidBounds.get(o);
-    if (c?.key !== key) this.rigidBounds.set(o, (c = { key, box: o.geo.poses ? o.geo.bounds() : null }));
+  private boundsOf(o: RigidObject<G["rigid"]> | MeshObject<G["mesh"]>): [Vec3, Vec3] | null {
+    const key = `${o.kind === "rigid" ? o.poseVersion : o.version}/${this.isolated}/${this.hiddenVersion}`;
+    let c = this.meshBounds.get(o);
+    if (c?.key !== key) this.meshBounds.set(o, (c = { key, box: o.kind === "mesh" || o.geo.poses ? o.geo.bounds() : null }));
     return c!.box;
   }
 
@@ -353,8 +486,11 @@ export abstract class SceneRenderer<R = unknown, B = unknown> {
     };
     for (const o of this.objects.values()) {
       if (o.kind === "labels" || !this.shown(o.name)) continue;
-      if (o.kind === "rigid") for (const p of this.boundsOf(o) ?? []) add(p);
-      else if (!o.geo.userHidden)
+      if (o.kind === "rigid" || o.kind === "mesh") for (const p of this.boundsOf(o) ?? []) add(p);
+      else if (o.kind === "curves") for (const p of o.geo.bounds() ?? []) add(p);
+      else if (o.kind === "points") {
+        for (let i = 0; i < o.geo.count; i++) if (!o.geo.hidden[i]) add(o.geo.points, 3 * i); // the centers, as native
+      } else if (!o.geo.userHidden)
         for (let v = 0; v < o.geo.numVertices; v++) if (!o.geo.hidden[Math.floor(v / 8)]) add(o.geo.pos, 3 * v);
     }
     return Number.isFinite(lo[0]) ? [lo, hi] : null;

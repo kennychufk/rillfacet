@@ -19,7 +19,7 @@
 //
 // Coordinates: pointer deltas in CSS pixels (as ImGui's), picking and
 // projection in device pixels (the canvas's).
-import { type Geo, RigidGeo } from "./geometry";
+import { BoxGeo, CurveGeo, type Geo, RigidGeo, SurfaceGeo } from "./geometry";
 import { type Vec3 } from "./math";
 import { type SceneRenderer } from "./scene";
 import {
@@ -34,6 +34,9 @@ const ACTIVE = [1.0, 0.93, 0.75, 1];
 const BORDER = [0.05, 0.05, 0.05, 1.5];
 const HALO = [0.05, 0.05, 0.06, 0.75];
 const MEASURE = [1.0, 0.86, 0.35, 1];
+
+// Meshes whose bodies (segments) hide one by one.
+const hidesBodies = (g: Geo): g is RigidGeo | SurfaceGeo => g instanceof RigidGeo || g instanceof SurfaceGeo;
 
 export function formatMeasure(d: number): string {
   const g = (x: number) => String(Number(x.toPrecision(4)));
@@ -123,6 +126,10 @@ export class Interaction {
       const [p] = await this.renderer.readIds(Math.floor(x), Math.floor(y), 1, 1);
       const g = this.scene.find(p.object);
       if (g instanceof RigidGeo) this.onIsolate(g.instanceOf(p.segment));
+      else if ((g instanceof SurfaceGeo || g instanceof CurveGeo) && this.renderer.envInfo()) {
+        const n = g instanceof SurfaceGeo ? g.numFaces : g.numEdges, q = g instanceof SurfaceGeo ? g.pos : g.nodes;
+        this.onIsolate(g.instances > 1 ? Math.floor((p.element * g.instances) / n) : this.renderer.envOf(q[0], q[1]));
+      }
     });
     window.addEventListener("keydown", (e) => this.key(e));
   }
@@ -270,11 +277,13 @@ export class Interaction {
   envOf(e: ElementRef): number {
     const g = this.scene.find(e.object);
     if (!g) return -1;
-    if (g instanceof RigidGeo) {
-      const k = pickedKind(g, this.selection.mode);
-      const n = k === "vertex" ? g.V : k === "edge" ? g.edges.edges.length / 2 : k === "face" ? g.T : g.B;
-      return Math.floor(e.index / n);
+    const k = pickedKind(g, this.selection.mode);
+    if (hidesBodies(g)) {
+      const n = k === "vertex" ? g.numVertices : k === "edge" ? g.numEdges : k === "face" ? g.numFaces : g.numSegments;
+      return Math.floor((e.index * g.instances) / n);
     }
+    if (g instanceof CurveGeo && g.instances > 1 && k !== "segment")
+      return Math.floor((e.index * g.instances) / (k === "vertex" ? g.numNodes : g.numEdges));
     const p = elementPosition(this.scene, this.selection.mode, e);
     return this.renderer.envOf(p[0], p[1]);
   }
@@ -284,8 +293,8 @@ export class Interaction {
   hiddenCount(): number {
     let n = 0;
     for (const g of this.scene.all()) {
-      if (g instanceof RigidGeo) for (const h of g.userHidden) n += h;
-      else if (g.kind === "mesh" && "userHidden" in g && g.userHidden) n++;
+      if (hidesBodies(g)) for (const h of g.userHidden) n += h;
+      else if (g instanceof BoxGeo && g.userHidden) n++;
     }
     return n;
   }
@@ -295,8 +304,8 @@ export class Interaction {
     let n = 0;
     for (const e of this.selection.items) {
       const g = this.scene.find(e.object);
-      if (g instanceof RigidGeo && e.index < g.numSegments) g.userHidden[e.index] = 1;
-      else if (g?.kind === "mesh" && "userHidden" in g) (g as { userHidden: boolean }).userHidden = true;
+      if (g && hidesBodies(g) && e.index < g.numSegments) g.userHidden[e.index] = 1;
+      else if (g instanceof BoxGeo) g.userHidden = true;
       else continue;
       n++;
     }
@@ -309,11 +318,11 @@ export class Interaction {
   unhideAll(): number {
     let n = 0;
     for (const g of this.scene.all()) {
-      if (g instanceof RigidGeo) {
+      if (hidesBodies(g)) {
         for (const h of g.userHidden) n += h;
         g.userHidden.fill(0);
-      } else if (g.kind === "mesh" && "userHidden" in g && g.userHidden) {
-        (g as { userHidden: boolean }).userHidden = false;
+      } else if (g instanceof BoxGeo && g.userHidden) {
+        g.userHidden = false;
         n++;
       }
     }
@@ -459,6 +468,12 @@ export class Interaction {
         } else if (k === "face" && xray && e.index < g.numFaces) {
           const p = g.face(e.index).map((i) => g.vertex(i));
           for (let c = 0; c < 3; c++) line(p[c], p[(c + 1) % 3], col, this.renderer.settings.wireWidth + 1, 1);
+        }
+      } else if (g.kind === "curves") {
+        if (k === "vertex" && e.index < g.numNodes) dot(g.node(e.index), col, isActive ? 10 : 8, 0.35, BORDER);
+        if (k === "edge" && e.index < g.numEdges) {
+          const [a, b] = g.edge(e.index);
+          line(g.node(a), g.node(b), col, 3, 1); // inside the tube
         }
       } else if (k !== "segment") {
         dot(elementPosition(this.scene, mode, e), col, 10, 0.4, BORDER);

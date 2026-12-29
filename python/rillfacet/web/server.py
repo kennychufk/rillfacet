@@ -70,8 +70,8 @@ import time
 
 import numpy as np
 
-from ..scene_api import (Backend, Boxes, Images, Labels, Points, Polyline,
-                         RigidMesh)
+from ..scene_api import (Backend, Boxes, Curves, DeformableMesh, Images,
+                         Labels, Points, Polyline, RigidMesh)
 from .images import encode_sheet
 from .protocol import VERSION, encode
 
@@ -747,8 +747,15 @@ class StreamBackend(Backend):
             elif isinstance(o, Labels):
                 if o.values is not None:
                     f["values"] = o.values.copy()
+            elif isinstance(o, (DeformableMesh, Curves)):
+                f["vertices"] = _host_copy(o.vertices)
+                if o.values is not None:
+                    f["values"] = _host_copy(o.values)
+                cuda |= any(hasattr(x, "is_pinned") for x in f.values())
             elif isinstance(o, (Points, Polyline)):
-                f["points"] = o.points.copy()
+                for k in ("points", "radii", "values"):
+                    if getattr(o, k, None) is not None:
+                        f[k] = getattr(o, k).copy()
             if f:
                 objects[o.name] = f
         images = None

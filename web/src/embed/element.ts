@@ -12,7 +12,9 @@
 // screen, plays only while visible, loops, and frees its GPU memory when it is
 // far away, so a page can hold many.
 import css from "./embed.css?inline";
+import legendCss from "../legend.css?inline";
 import { GLRenderer } from "../gl/renderer";
+import { LegendView } from "../legend";
 import { Camera } from "../math";
 import { type Replay } from "../replay";
 import { type FontInfo, loadFont } from "../text";
@@ -54,6 +56,7 @@ export class ClipElement extends HTMLElement {
   private scrub: HTMLInputElement;
   private time: HTMLElement;
   private hint: HTMLElement;
+  private legend: LegendView;
   private hintTimer = 0;
   private orbit!: Orbit;
   private camera = new Camera();
@@ -74,7 +77,7 @@ export class ClipElement extends HTMLElement {
   constructor() {
     super();
     const root = this.attachShadow({ mode: "open" });
-    root.innerHTML = `<style>${css}</style><div class="wrap"><div class="stage"><div class="hint"></div>
+    root.innerHTML = `<style>${legendCss}${css}</style><div class="wrap"><div class="stage"><div class="legend"></div><div class="hint"></div>
       <div class="bar"><button class="play"></button><input type="range" min="0" step="any" value="0" aria-label="Time">
       <span class="time"></span><button class="full"></button></div></div>
       <slot></slot></div>`;
@@ -82,6 +85,7 @@ export class ClipElement extends HTMLElement {
     this.wrap = $(".wrap");
     this.stage = $(".stage");
     this.hint = $(".hint");
+    this.legend = new LegendView($(".legend"));
     this.playButton = $(".play");
     this.scrub = $("input");
     this.time = $(".time");
@@ -353,6 +357,7 @@ export class ClipElement extends HTMLElement {
       const aspect = this.canvas.clientWidth / Math.max(this.canvas.clientHeight, 1);
       this.camera.fovy = 2 * Math.atan(Math.tan(FOV / 2) * Math.max(1, Math.min(FIT_ASPECT / aspect, 3)));
       r.render();
+      this.legend.update(r.legends());
     }
     if (this.playing || this.camera.animating || this.dirty) this.raf = requestAnimationFrame((t) => this.tick(t));
   }

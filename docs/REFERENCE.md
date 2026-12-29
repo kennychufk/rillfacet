@@ -162,8 +162,8 @@ gizmo, HUD and colorbar stay inside it; place your own overlays there too.
 
 Backend-neutral scenes: `rillfacet.scene_api.Scene` describes what to show,
 split by how often it changes: rigid meshes (body-local vertices once, one
-pose per instance and body per frame), boxes, points, polylines, labels
-(fixed texts, or values a backend formats with `fmt`) and named channels.
+pose per instance and body per frame), cloth, soft bodies and ropes (every
+vertex per frame), boxes, points, polylines, labels (fixed texts, or values a backend formats with `fmt`) and named channels.
 `NativeBackend(viewer)` mirrors it into a viewer (`scene.draw_overlay()` from
 the callback for the labels); the web viewer's stream and recorder backends
 take the same calls, and a backend added later is sent the whole scene.
@@ -175,6 +175,24 @@ bodies = sc.rigid_mesh("bodies", local_verts, vertex_body, tris, body_tri_offset
                        instances=4, offsets=grid)
 bodies.set_poses(poses)                 # [4, B, 7] translation + xyzw quaternion
 ```
+
+What deforms sends its vertices, and can be colored by a quantity:
+
+```python
+from rillfacet.scene_api import Quantity
+cloth = sc.deformable_mesh("cloth", verts, tris,
+                           quantity=Quantity("speed", unit="m/s", range=(0, 2)))
+jelly = sc.soft_body("jelly", verts, tets, quantity=Quantity("stress", on="cell"))
+rope = sc.curves("rope", nodes, radius=0.01)       # a chain, or pass the edges
+cloth.set_vertices(verts, speed)                   # [V, 3], or [E, V, 3] with instances
+```
+
+`soft_body` takes the vertices and values of the whole tetrahedral mesh but
+keeps only its outer surface, so a slice plane shows a hollow shell. A
+`Quantity` holds one number per `vertex`, `face`, `cell` (tetrahedron) or
+`edge` (curves), a colormap (`scene_api.COLORMAPS`) and a unit; viewers show a
+legend. Without a `range` the colors span the current frame's values, or in a
+recording all of its values. `points` take a quantity too.
 
 Every object has display DEFAULTS, `obj.set_display(visible=, opacity=)`:
 the native viewer's Structures list and the web Display panel (a Visible box
@@ -468,7 +486,8 @@ copied to pinned memory without blocking. `RecordWriter(root)` writes records
 on a background thread (`<root>/<id>/meta.json, tracks.npz, summary.json`,
 the static scene once per content hash under `<root>/scenes/`, an
 `index.json`); pose tracks store never-moving bodies once and the rest as
-time-delta-coded int16. `read_record(path)` returns `(meta, record,
+time-delta-coded int16, and vertex tracks (cloth, ropes, soft bodies) as
+quantized differences in time and along the mesh. `read_record(path)` returns `(meta, record,
 summary)`. A training loop can record every checkpoint's evaluation this way.
 Image tracks (below) are JPEG in their own `images_<track>.bin`; deleting that
 file leaves a record that replays without images.
@@ -577,7 +596,12 @@ scrolls the page. Where the browser has no fullscreen for page elements (iPhones
 the button makes the viewer fill the window. The children show when WebGL2 or the
 clip is missing.
 It draws the Studio style with the client's WebGL2 renderer
-(`golden_gl.py --embed` compares it); polylines are not drawn.
+(`golden_gl.py --embed` compares it), with a legend for each quantity.
+
+Rigid bodies cost tens of KB. Cloth, ropes and soft bodies store every vertex,
+thinned to `rate` (25) samples a second, which playback interpolates, at `bits`
+(14) per coordinate: about 90 KB a second for a cloth of 961 vertices or 16
+rods of 4,096 nodes, colored by speed. `bits=12` saves about 15 %.
 
 The built client is not committed (`python/rillfacet/web/static/` is
 ignored). `pip install .` / `pip wheel .` build it into the wheel with npm

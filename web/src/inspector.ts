@@ -3,11 +3,11 @@
 // the measure tool, a property table of the selection and the measurement
 // list. The controls are built once; the table and list update in place,
 // so a click is never lost to a rebuild between press and release.
+import { quantityLabel } from "./geometry";
 import { type Interaction } from "./interaction";
 import { type Vec3 } from "./math";
 import {
-  anchorLabel, elementPosition, measurementValue, PICK_MODE_NAMES, pickedKind, PickMode,
-  segmentBounds,
+  anchorLabel, elementPosition, itemsBounds, measurementValue, PICK_MODE_NAMES, pickedKind, PickMode, segmentBounds,
 } from "./selection";
 import { formatG } from "./text";
 
@@ -137,23 +137,25 @@ export class Inspector {
     const e = items[0], g = scene.find(e.object);
     const out: Row[] = [["Object", g?.name ?? "?"]];
     if (!g) return out;
-    if (g.kind === "points") {
-      if (pickedKind(g, mode) === "segment") {
-        out.push(["Points", String(g.count)]);
-        const b = [0, 1, 2].map((k) => {
-          let lo = Infinity, hi = -Infinity;
-          for (let i = 0; i < g.count; i++) {
-            lo = Math.min(lo, g.point(i)[k] - g.radius(i));
-            hi = Math.max(hi, g.point(i)[k] + g.radius(i));
-          }
-          return [lo, hi];
-        });
-        if (g.count) {
-          out.push(["Size", fmt3(b.map(([l, h]) => h - l) as Vec3)]);
-          out.push(["Bounds center", fmt3(b.map(([l, h]) => (l + h) / 2) as Vec3)]);
-        }
-      } else if (e.index < g.count) {
-        out.push(["Point", String(e.index)], ["Position", fmt3(g.point(e.index))], ["Radius", formatG(g.radius(e.index), 4)]);
+    const kind = pickedKind(g, mode), v = g.values;
+    // The value it is colored by, if on this kind of element (ui.cpp quantity_rows).
+    const quantity: Row[] = v?.data && v.info.on === kind && e.index < v.data.length ? [[quantityLabel(v.info), g6(v.data[e.index])]] : [];
+    if (g.kind !== "mesh") { // ui.cpp element_rows
+      const p = (x: Vec3): Row => ["Position", fmt3(x)];
+      if (kind === "segment") {
+        if (g.kind === "points") out.push(["Points", String(g.count)]);
+        else out.push(["Nodes", String(g.numNodes)], ["Edges", String(g.numEdges)]);
+        const b = itemsBounds(g);
+        if (b) out.push(["Size", fmt3([0, 1, 2].map((k) => b[1][k] - b[0][k]) as Vec3)],
+          ["Bounds center", fmt3([0, 1, 2].map((k) => (b[0][k] + b[1][k]) / 2) as Vec3)]);
+      } else if (g.kind === "points") {
+        if (e.index < g.count) out.push(["Point", String(e.index)], p(g.point(e.index)), ["Radius", formatG(g.radius(e.index), 4)], ...quantity);
+      } else if (kind === "vertex") {
+        if (e.index < g.numNodes) out.push(["Node", String(e.index)], p(g.node(e.index)), ...quantity);
+      } else if (e.index < g.numEdges) {
+        const [a, b] = g.edge(e.index), pa = g.node(a), pb = g.node(b);
+        out.push(["Edge", String(e.index)], p(elementPosition(scene, mode, e)), ["Nodes", `${a}, ${b}`],
+          ["Length", g6(Math.hypot(pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]))], ...quantity);
       }
       return out;
     }
@@ -166,7 +168,7 @@ export class Inspector {
     };
     switch (mode) {
       case PickMode.Vertex:
-        out.push(["Vertex", String(e.index)], ["Position", fmt3(g.vertex(e.index))]);
+        out.push(["Vertex", String(e.index)], ["Position", fmt3(g.vertex(e.index))], ...quantity);
         seg = g.segmentOfVertex(e.index);
         break;
       case PickMode.Edge: {
@@ -183,7 +185,7 @@ export class Inspector {
         const u = sub(p1, p0), w = sub(p2, p0);
         const n: Vec3 = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
         out.push(["Face", String(e.index)], ["Vertices", f.join(", ")], ["Area", g6(0.5 * Math.hypot(...n))],
-          ["Normal", fmt3(unit(n))], ["Centroid", fmt3([0, 1, 2].map((k) => (p0[k] + p1[k] + p2[k]) / 3) as Vec3)]);
+          ["Normal", fmt3(unit(n))], ["Centroid", fmt3([0, 1, 2].map((k) => (p0[k] + p1[k] + p2[k]) / 3) as Vec3)], ...quantity);
         seg = g.segmentOfFace(e.index);
         break;
       }

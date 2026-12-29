@@ -1,7 +1,8 @@
 // A replay held in the browser: the `replay` message's tracks plus the pose
 // chunks as they arrive (see python/rillfacet/web/replay.py). sample(t)
 // rebuilds the scene state at tick t — each track's latest sample at or
-// before t, poses interpolated (lerp + slerp) between samples — in the same
+// before t, poses (lerp + slerp), vertices and their values (lerp)
+// interpolated between samples — in the same
 // {object: {field: Arr}} shape as a live frame, so the renderer and panel
 // take it as is. Image tracks come apart from that, as JPEG sheets, only when
 // asked for (ImageTrack).
@@ -16,9 +17,12 @@ interface PoseInfo {
   chunk: number; chunks: number;
 }
 
+// Vertices and values (record.py encode_samples).
+interface QuantInfo { samples: number; shape: [number, number, number]; bits: number; lo: Arr; span: number; chunks: number }
+
 interface ImagesTrackInfo { samples: number; shape: number[] }
 
-interface TrackMsg { object: string; field: string; t: Arr; values?: Arr; pose?: PoseInfo; images?: ImagesTrackInfo }
+interface TrackMsg { object: string; field: string; t: Arr; values?: Arr; pose?: PoseInfo; quant?: QuantInfo; images?: ImagesTrackInfo }
 
 export interface EnvSummary { env: number; end_step: number; [k: string]: unknown }
 
@@ -38,6 +42,50 @@ export interface ReplayMsg {
 export interface ChunkMsg { id: number; track: number; start: number; count: number; shape: number[]; data: Arr }
 
 export interface ImagesMsg { id: number; track: number; start: number; sizes: Arr; data: Arr }
+
+const inflate = async (c: ChunkMsg) =>
+  new Response(new Blob([c.data.data as BlobPart]).stream().pipeThrough(new DecompressionStream("deflate"))).arrayBuffer();
+
+// Everything moves: samples [n, M, C], played by linear interpolation.
+class SampleTrack {
+  loaded = 0; // samples available (a prefix)
+  private q: Uint16Array; // [K, n, M, C]
+  private out: Float32Array;
+  private row: number;
+
+  constructor(readonly info: QuantInfo) {
+    this.row = info.shape.reduce((a, b) => a * b, 1);
+    this.q = new Uint16Array(info.samples * this.row);
+    this.out = new Float32Array(this.row);
+    if (info.chunks === 0) this.loaded = info.samples;
+  }
+
+  async addChunk(c: ChunkMsg) {
+    const bytes = new Uint8Array(await inflate(c)); // all low bytes, then all high ones
+    const { q, row } = this, C = this.info.shape[2], M = row / C, half = bytes.length / 2;
+    let at = 0;
+    for (let k = c.start; k < c.start + c.count; k++)
+      for (let d = 0; d < C; d++) {
+        let delta = 0; // in time, itself coded as differences along the elements
+        for (let i = 0; i < M; i++, at++) {
+          const z = bytes[at] | (bytes[half + at] << 8);
+          delta += (z >> 1) ^ -(z & 1);
+          const j = k * row + C * i + d;
+          q[j] = (k > c.start ? q[j - row] : 0) + delta; // wraps, like the encoder's
+        }
+      }
+    this.loaded = Math.max(this.loaded, c.start + c.count);
+  }
+
+  sample(i: number, alpha: number): Float32Array {
+    const { q, out, row } = this, { lo, span, bits, shape } = this.info, C = shape[2];
+    const s = span / (2 ** bits - 1), a = i * row, b = Math.min(i + 1, this.loaded - 1) * row;
+    for (let j = 0; j < row; j++) out[j] = (q[a + j] + (q[b + j] - q[a + j]) * alpha) * s + lo.data[j % C];
+    return out;
+  }
+
+  get shape() { return this.info.shape[2] === 1 ? this.info.shape.slice(0, 2) : this.info.shape; }
+}
 
 class PoseTrack {
   readonly n: number;
@@ -69,10 +117,10 @@ class PoseTrack {
     if (info.chunks === 0) this.loaded = info.samples; // nothing moves
   }
 
+  get shape() { return [this.n, this.B, 7]; }
+
   async addChunk(c: ChunkMsg) {
-    const bytes = c.data.data as Uint8Array;
-    const stream = new Blob([bytes as BlobPart]).stream().pipeThrough(new DecompressionStream("deflate"));
-    const d = new Int16Array(await new Response(stream).arrayBuffer());
+    const d = new Int16Array(await inflate(c));
     const row = this.n * this.dyn.length * 7;
     const dst = this.q.subarray(c.start * row, (c.start + c.count) * row);
     // Undo the delta coding along time (int16 wraps, like the encoder's).
@@ -190,7 +238,7 @@ export class Replay {
   readonly msg: ReplayMsg;
   readonly numEnvs: number;
   readonly endStep: number[];
-  private poses = new Map<number, PoseTrack>();
+  private moving = new Map<number, PoseTrack | SampleTrack>(); // in chunks, by track
   private cache = new Map<number, number>(); // track -> last sample index sent
   private chain: Promise<void> = Promise.resolve();
   images: ImageTrack | null = null;
@@ -200,15 +248,21 @@ export class Replay {
 
   constructor(msg: ReplayMsg) {
     this.msg = msg;
-    const rigid = msg.scene.objects.find((o) => o.kind === "rigid_mesh");
-    this.numEnvs = rigid ? rigid.attrs.instances : 0;
+    // As SceneRenderer.envInfo().
+    const find = (f: (o: SceneObject) => boolean) => msg.scene.objects.find(f);
+    const envs = find((o) => o.kind === "rigid_mesh") ?? find((o) => o.kind === "mesh" || (o.kind === "curves" && o.attrs.instances > 1));
+    this.numEnvs = envs ? envs.attrs.instances : 0;
     this.endStep = Array.from({ length: this.numEnvs }, (_, e) =>
       msg.summary.envs?.[e]?.end_step ?? msg.duration);
     let total = 0;
     msg.tracks.forEach((tr, i) => {
       if (tr.pose) {
-        this.poses.set(i, new PoseTrack(tr.pose));
+        this.moving.set(i, new PoseTrack(tr.pose));
         total += tr.pose.chunks;
+      }
+      if (tr.quant) {
+        this.moving.set(i, new SampleTrack(tr.quant));
+        total += tr.quant.chunks;
       }
       if (tr.images) this.images = new ImageTrack(tr.t.data);
     });
@@ -225,10 +279,10 @@ export class Replay {
   }
   get ctrlTicks() { return this.physTicks * (this.msg.meta.decimation ?? 1); }
 
-  // Ticks with poses available (the loaded prefix).
+  // Ticks with poses and vertices available (the loaded prefix).
   get loadedUntil(): number {
     let t = this.duration;
-    for (const [i, p] of this.poses) {
+    for (const [i, p] of this.moving) {
       const tt = this.msg.tracks[i].t.data;
       t = Math.min(t, p.loaded ? tt[p.loaded - 1] : 0);
     }
@@ -238,7 +292,7 @@ export class Replay {
   addChunk(c: ChunkMsg): Promise<void> {
     // Serialized: chunks complete in arrival order.
     this.chain = this.chain.then(async () => {
-      await this.poses.get(c.track)?.addChunk(c);
+      await this.moving.get(c.track)?.addChunk(c);
       this.chunksDone++;
       this.onChunk();
     });
@@ -282,15 +336,13 @@ export class Replay {
     this.msg.tracks.forEach((tr, i) => {
       if (tr.images) return;
       const tt = tr.t.data;
-      const pose = this.poses.get(i);
-      if (pose) {
-        if (!pose.loaded) return;
-        const k = lastAtOrBefore(tt, t, pose.loaded);
-        const span = k + 1 < pose.loaded ? tt[k + 1] - tt[k] : 0;
+      const m = this.moving.get(i);
+      if (m) {
+        if (!m.loaded) return;
+        const k = lastAtOrBefore(tt, t, m.loaded);
+        const span = k + 1 < m.loaded ? tt[k + 1] - tt[k] : 0;
         const alpha = span > 0 ? Math.max(0, Math.min(1, (t - tt[k]) / span)) : 0;
-        (objects[tr.object] ??= {})[tr.field] = {
-          data: pose.sample(k, alpha), shape: [pose.n, pose.B, 7],
-        };
+        (objects[tr.object] ??= {})[tr.field] = { data: m.sample(k, alpha), shape: m.shape };
         return;
       }
       const v = tr.values!;

@@ -20,6 +20,11 @@ element is one script, :func:`embed_dir`, to copy next to the page::
         mesh.set_poses(poses)
     write_clip("slide.rfclip", rec.finish(), tick_seconds=dt)
 
+Rigid bodies cost little (tens of KB). Cloth, ropes and soft bodies store every
+vertex: they are thinned to ``rate`` samples a second, which playback
+interpolates, and ``bits`` per coordinate, e.g. about 90 KB a second for a
+cloth of 1,000 vertices colored by its speed.
+
 The file is one gzipped message of the wire protocol (:mod:`.protocol`):
 ``{"type": "clip", "version": 1, "replay": <the replay message>, "chunks":
 [<replay_chunk messages>]}``, see :mod:`.replay`. What only camera renderers
@@ -30,8 +35,10 @@ from __future__ import annotations
 import gzip
 import pathlib
 
+import numpy as np
+
 from .protocol import decode, encode
-from .record import Record
+from .record import Record, decode_samples, encode_samples, is_samples
 from .replay import ReplayData
 
 __all__ = ["write_clip", "read_clip", "embed_dir"]
@@ -39,7 +46,8 @@ __all__ = ["write_clip", "read_clip", "embed_dir"]
 VERSION = 1
 
 #: Object kinds the viewers draw, and what they need of a rigid mesh.
-_KINDS = ("rigid_mesh", "boxes", "points", "polyline", "labels")
+_KINDS = ("rigid_mesh", "mesh", "curves", "boxes", "points", "polyline",
+          "labels")
 _RIGID_ARRAYS = ("local_vertices", "vertex_body", "triangles",
                  "body_triangle_offsets", "offsets", "segment_colors",
                  "segment_visible")
@@ -58,15 +66,38 @@ def _strip(snapshot: dict) -> dict:
     return dict(snapshot, objects=objects)
 
 
-def write_clip(path, record: Record, *, tick_seconds: float,
-               name: str = "") -> pathlib.Path:
+def _thin(t, v, tick_seconds: float, rate: float, bits: int):
+    """A track of :func:`encode_samples` at about ``rate`` samples a second:
+    the first, the last, and those in between at least that far apart."""
+    v = decode_samples(v) if isinstance(v, dict) else np.asarray(v)
+    v = v.reshape(*v.shape[:3], -1)
+    gap = (1.0 / (rate * tick_seconds) if rate * tick_seconds > 0 else 0) - 1e-6
+    keep = [0] if len(t) else []
+    for k in range(1, len(t)):
+        if t[k] - t[keep[-1]] >= gap or k == len(t) - 1:
+            keep.append(k)
+    return np.asarray(t)[keep], encode_samples(v[keep], bits)
+
+
+def write_clip(path, record: Record, *, tick_seconds: float, name: str = "",
+               rate: float = 25.0, bits: int = 14) -> pathlib.Path:
     """Write ``record`` (:meth:`Recorder.finish`) as the clip ``path``.
     ``tick_seconds`` is the duration of one recorder tick. The view starts at
-    the scene's camera (``Scene.look_at``), or frames everything."""
+    the scene's camera (``Scene.look_at``), or frames everything. ``rate``
+    (Hz) and ``bits`` are those of deformable meshes and curves: lower ones
+    make smaller files (values that color them take at most 12 bits)."""
     snapshot = _strip(record.snapshot)
     kept = {o["name"] for o in snapshot["objects"]}
-    rec = Record(snapshot, {k: v for k, v in record.tracks.items()
-                            if k[0] in kept})
+    tracks = {}
+    for (obj, field), (t, v) in record.tracks.items():
+        if obj not in kept:
+            continue
+        if isinstance(v, dict) and "starts" in v or (
+                not isinstance(v, dict) and is_samples(field, v)):
+            t, v = _thin(t, v, tick_seconds, rate,
+                         bits if field == "vertices" else min(bits, 12))
+        tracks[(obj, field)] = (t, v)
+    rec = Record(snapshot, tracks)
     data = ReplayData({}, rec, {}, source="clip", name=name,
                       tick_seconds=tick_seconds)
     msg = dict(type="clip", version=VERSION, replay=data.header(0),

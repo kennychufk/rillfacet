@@ -2,10 +2,12 @@
 // window (ui.cpp display_panel): shading (Solid / Wireframe) with the wire
 // options, style and its knobs, shadows, ambient occlusion, outlines,
 // exposure, grid, the slice plane, and per object visibility, opacity
-// (see-through), "cut by the slice plane" and, in Environment PBR,
-// metallic / roughness. Settings are remembered in this browser.
+// (see-through), "cut by the slice plane", what colors it and, in
+// Environment PBR, metallic / roughness. Settings are remembered in this browser.
+import { COLORMAPS, colormapIndex } from "./colormaps";
 import { ENVIRONMENTS, MATCAPS, matcapDefaultTint } from "./environment";
 import { applyStyleDefaults, defaultSettings, type DisplaySettings, type StyleName, STYLES } from "./frame";
+import { quantityLabel } from "./geometry";
 import { type ObjectDisplay, type SceneRenderer } from "./scene";
 
 const KEY = "rillfacet.display.v1";
@@ -270,7 +272,14 @@ export class DisplayPanel {
       box.className = "d-object";
       box.append(Object.assign(document.createElement("div"), { className: "d-name", textContent: name }));
       box.append(this.check("Visible", () => d.visible, (v) => (d.visible = v)));
-      box.append(this.slider("Opacity", () => d.opacity, (v) => (d.opacity = v), 0.05, 1));
+      const kind = r.kindOf(name), q = r.quantityOf(name);
+      if (kind !== "points" && kind !== "curves") // always opaque
+        box.append(this.slider("Opacity", () => d.opacity, (v) => (d.opacity = v), 0.05, 1));
+      if (q) {
+        box.append(this.check(`Color by ${quantityLabel(q)}`, () => d.colored, (v) => (d.colored = v), true));
+        if (d.colored)
+          box.append(this.select("Colormap", [...COLORMAPS], () => colormapIndex(d.colormap || q.colormap), (i) => (d.colormap = COLORMAPS[i])));
+      }
       if (sl.enabled) box.append(this.check("Cut by the slice plane", () => d.sliced, (v) => (d.sliced = v)));
       if (s.style === "pbr") {
         box.append(this.slider("Metallic", () => d.metallic, (v) => (d.metallic = v), 0, 1));

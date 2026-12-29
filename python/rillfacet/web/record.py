@@ -5,7 +5,8 @@ A :class:`Recorder` is a ``scene_api`` backend. Between :meth:`Recorder.start`
 and :meth:`Recorder.finish` it logs every scene update against a clock the
 caller advances with :meth:`Recorder.tick` (e.g. the physics step index), as
 TRACKS: ``(object, field)`` -> sample times ``t [K]`` + values ``[K, ...]``.
-Rigid-mesh poses become the ``(name, "poses")`` track, box sets their
+Rigid-mesh poses become the ``(name, "poses")`` track, deformable meshes and
+curves their ``vertices`` and ``values``, box sets their
 ``lo``/``hi``/``colors``, labels their ``values``, channels
 ``("channels", name)``, and so on. Replay shows, at time ``t``, each track's
 latest sample at or before ``t`` over the start snapshot.
@@ -17,7 +18,10 @@ once per content hash as ``<root>/scenes/<hash>.npz`` and ``<root>/index.json``
 lists the records (append-only). Pose tracks are compressed: bodies that
 never move are stored once, the rest quantized to int16 (positions over
 their range, quaternions over [-1, 1]); :func:`pose_codec_error` reports the
-worst position error. Image tracks (:class:`~rillfacet.scene_api.Images`) are
+worst position error. Vertices and their values (every one moves) are 16-bit
+too, in chunks a replay sends as they are (:func:`encode_samples`): a sample
+per simulation step of a large cloth is still a lot of data, so update the
+scene at the rate you want to watch, e.g. 50 Hz. Image tracks (:class:`~rillfacet.scene_api.Images`) are
 JPEG sheets (:mod:`.images`) in a file of their own, ``images_<track>.bin``
 with the offsets in ``tracks.npz``: replays read it only when asked to, and
 deleting it leaves a record that replays without images.
@@ -32,25 +36,33 @@ import json
 import os
 import queue
 import threading
+import zlib
 
 import numpy as np
 
-from ..scene_api import (Backend, Boxes, Images, Labels, Points, Polyline,
-                         RigidMesh, _host)
+from ..scene_api import (Backend, Boxes, Curves, DeformableMesh, Images,
+                         Labels, Points, Polyline, RigidMesh, _host)
 from .images import decode_images, encode_images
 
 __all__ = ["Recorder", "Record", "RecordWriter", "write_record",
            "read_record", "read_index", "encode_poses", "decode_poses",
-           "pose_codec_error", "load_images"]
+           "pose_codec_error", "encode_samples", "decode_samples",
+           "decode_sample_chunk", "load_images"]
 
 #: Samples per pinned host chunk for GPU tracks.
 _CHUNK = 512
 
+#: Largest number of samples, and of bytes before compression (at least 8
+#: samples), of an :func:`encode_samples` chunk.
+_SAMPLES, _SAMPLE_BYTES = 256, 1 << 22
+
 #: Per object kind: snapshot arrays that are dynamic (recorded as tracks,
 #: left out of the stored snapshot) and the updates that log the initial
 #: dynamic state.
-_DYNAMIC = {"rigid_mesh": ("poses",), "labels": ("values",)}
+_DYNAMIC = {"rigid_mesh": ("poses",), "labels": ("values",),
+            "mesh": ("vertices", "values"), "curves": ("vertices", "values")}
 _INITIAL = {"rigid_mesh": ("poses", "colors"), "boxes": ("boxes",),
+            "mesh": ("vertices", "values"), "curves": ("vertices", "values"),
             "labels": ("values",), "points": ("points",),
             "polyline": ("points",), "images": ("images",)}
 
@@ -190,8 +202,16 @@ class Recorder(Backend):
             self._log(n, "hi", obj.hi)
             if obj.colors is not None:
                 self._log(n, "colors", obj.colors)
+        elif isinstance(obj, (DeformableMesh, Curves)):
+            if what == "vertices":
+                self._log(n, "vertices", obj.vertices)
+            elif what == "values" and obj.values is not None:
+                self._log(n, "values", obj.values)
         elif isinstance(obj, (Points, Polyline)):
             self._log(n, "points", obj.points)
+            for k in ("radii", "values"):
+                if getattr(obj, k, None) is not None:
+                    self._log(n, k, getattr(obj, k))
         elif isinstance(obj, Labels) and what == "values":
             if obj.values is not None:
                 self._log(n, "values", obj.values)
@@ -258,6 +278,76 @@ def pose_codec_error(enc: dict) -> float:
     """Worst-case position quantization error (world units)."""
     return 0.0 if "pos_span" not in enc else float(
         np.max(enc["pos_span"]) / 65535.0 / 2.0)
+
+
+# --------------------------------------------------------------------------
+# vertex codec
+# --------------------------------------------------------------------------
+
+def encode_samples(v: np.ndarray, bits: int = 16) -> dict:
+    """Compress ``[K, n, M, C]`` samples in which everything moves (vertices:
+    C = 3, their values: C = 1) to ``bits`` per number, over one span for all
+    components. ``data`` holds zlib chunks, the ``i``-th of samples
+    ``starts[i]``... at bytes ``offsets[i]:offsets[i + 1]``.
+
+    A chunk is the quantized samples as differences in time (the first
+    sample's are to 0), then of consecutive elements (neighbors move alike),
+    zigzagged, component by component, all low bytes before all high bytes:
+    half the size of time differences alone on simulated cloth and rods."""
+    v = np.nan_to_num(np.asarray(v, np.float32))
+    K, n, M, C = v.shape
+    axes = (0, 1, 2)
+    lo = v.min(axis=axes) if v.size else np.zeros(C, np.float32)
+    span = max(float((v.max(axis=axes) - lo).max()) if v.size else 0.0, 1e-9)
+    count = int(np.clip(_SAMPLE_BYTES // max(2 * n * M * C, 1), 8, _SAMPLES))
+    starts, chunks = list(range(0, K, count)), []
+    for k0 in starts:
+        # [k, C, n * M] in wrapping 16-bit arithmetic
+        x = (v[k0:k0 + count].astype(np.float64) - lo) / span
+        q = np.round(x * (2**bits - 1)).astype(np.uint16)
+        q = q.reshape(len(q), n * M, C).transpose(0, 2, 1)
+        q = np.diff(q, axis=0, prepend=np.zeros_like(q[:1]))
+        d = np.diff(q, axis=2, prepend=np.zeros_like(q[:, :, :1])
+                    ).astype(np.int16)
+        z = ((d << 1) ^ (d >> 15)).astype("<u2")
+        b = np.ascontiguousarray(z).view(np.uint8).reshape(-1, 2)
+        chunks.append(zlib.compress(b.T.tobytes(), 9))
+    return dict(shape=np.asarray(v.shape, np.int64), bits=np.int64(bits),
+                lo=lo, span=np.float32(span),
+                starts=np.asarray(starts, np.int64),
+                offsets=np.cumsum([0] + [len(c) for c in chunks]),
+                data=np.frombuffer(b"".join(chunks), np.uint8))
+
+
+def decode_sample_chunk(data, count: int, shape) -> np.ndarray:
+    """The quantized samples ``[count, n, M, C]`` uint16 of one chunk of
+    :func:`encode_samples` (what the browser does); ``shape`` [n, M, C]."""
+    n, M, C = (int(x) for x in shape)
+    b = np.frombuffer(zlib.decompress(bytes(data)), np.uint8).reshape(2, -1)
+    z = b[0].astype(np.uint16) | (b[1].astype(np.uint16) << 8)
+    d = ((z >> 1) ^ (0 - (z & 1)).astype(np.uint16)).reshape(count, C, n * M)
+    q = np.cumsum(np.cumsum(d, axis=2, dtype=np.uint16), axis=0,
+                  dtype=np.uint16)
+    return q.transpose(0, 2, 1).reshape(count, n, M, C)
+
+
+def decode_samples(enc: dict) -> np.ndarray:
+    K, *shape = (int(x) for x in enc["shape"])
+    ends = [*enc["starts"][1:], K]
+    o = enc["offsets"]
+    q = [decode_sample_chunk(enc["data"][o[i]:o[i + 1]], int(e - s), shape)
+         for i, (s, e) in enumerate(zip(enc["starts"], ends))]
+    if not q:
+        return np.zeros((K, *shape), np.float32)
+    scale = enc["span"] / np.float32(2 ** int(enc["bits"]) - 1)
+    return np.concatenate(q).astype(np.float32) * scale + enc["lo"]
+
+
+def is_samples(field: str, v) -> bool:
+    """Tracks :func:`encode_samples` is for: ``vertices`` ``[K, n, V, 3]``
+    and the ``values`` ``[K, n, M]`` of meshes and curves."""
+    return ((field == "vertices" and np.ndim(v) == 4)
+            or (field == "values" and np.ndim(v) == 3))
 
 
 # --------------------------------------------------------------------------
@@ -328,6 +418,10 @@ def write_record(root: str, rid: str, record: Record, *, meta: dict,
             for k, a in enc.items():
                 arrays[f"{i}/poses.{k}"] = a
             entry["codec"] = "poses_q16"
+        elif is_samples(field, v):
+            for k, a in encode_samples(v.reshape(*v.shape[:3], -1)).items():
+                arrays[f"{i}/samples.{k}"] = a
+            entry["codec"] = "samples"
         elif field == "images" and v.ndim == 6:
             enc = encode_images(v)
             entry.update(codec="jpeg_sheet", file=f"images_{i}.bin")
@@ -375,9 +469,9 @@ def load_images(enc: dict) -> dict:
 
 
 def read_record(path: str, *, raw_poses: bool = False):
-    """``(meta, Record, summary)`` of the record directory ``path``. Pose
-    and image tracks are decoded, or with ``raw_poses`` left as their
-    :func:`encode_poses` dicts and, for images, ``{"shape", "offsets",
+    """``(meta, Record, summary)`` of the record directory ``path``. Pose,
+    vertex and image tracks are decoded, or with ``raw_poses`` left as their
+    :func:`encode_poses` / :func:`encode_samples` dicts and, for images, ``{"shape", "offsets",
     "path"}`` (what the web replay sends, see :func:`load_images`). An image
     track whose file was deleted is left out."""
     with open(os.path.join(path, "meta.json")) as f:
@@ -390,11 +484,14 @@ def read_record(path: str, *, raw_poses: bool = False):
     tracks = {}
     for e in meta["tracks"]:
         k = e["key"]
-        if e.get("codec") == "poses_q16":
-            pre = f"{k}/poses."
+        if e.get("codec") in ("poses_q16", "samples"):
+            poses = e["codec"] == "poses_q16"
+            pre = f"{k}/poses." if poses else f"{k}/samples."
             v = {n[len(pre):]: z[n] for n in z.files if n.startswith(pre)}
             if not raw_poses:
-                v = decode_poses(v)
+                v = decode_poses(v) if poses else decode_samples(v)
+                if e["field"] == "values":
+                    v = v[..., 0]
         elif e.get("codec") == "jpeg_sheet":
             file = os.path.join(path, e["file"])
             if not os.path.exists(file):

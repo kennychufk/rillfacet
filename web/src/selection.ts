@@ -1,8 +1,8 @@
 // Selection (vertex / edge / face / body) and measurements, a port of the
-// native src/rillfacet/selection.cpp for the web's structures (meshes and
-// point clouds, see geometry.ts).
+// native src/rillfacet/selection.cpp for the web's structures (meshes, point
+// clouds and curves, see geometry.ts).
 //
-// Picking reads the prepass id buffer (object id, face, segment per pixel),
+// Picking reads the prepass id buffer (object id, element, segment per pixel),
 // so what you click is exactly what you see; the exact hit point is then
 // refined on the CPU by intersecting the view ray with that triangle.
 import { type Geo, type MeshGeo } from "./geometry";
@@ -18,7 +18,7 @@ export interface IdPixel { object: number; element: number; segment: number; fla
 export const EMPTY_PIXEL: IdPixel = { object: 0, element: 0, segment: 0, flags: 0 };
 
 // A selected index: vertex / edge / face / segment of a mesh, point (or 0 =
-// the whole cloud in Body mode) of a point cloud.
+// the whole cloud in Body mode) of a point cloud, node / edge (or 0) of curves.
 export interface ElementRef { object: number; index: number }
 
 export type ElementKind = "vertex" | "edge" | "face" | "segment";
@@ -92,7 +92,8 @@ const key = (e: ElementRef) => `${e.object}:${e.index}`;
 // Element kind a pick mode selects on a structure.
 export function pickedKind(g: Geo, mode: PickMode): ElementKind {
   if (g.kind === "mesh") return (["vertex", "edge", "face", "segment"] as const)[mode];
-  return mode === PickMode.Body ? "segment" : "vertex";
+  if (mode === PickMode.Body) return "segment";
+  return g.kind === "curves" && mode !== PickMode.Vertex ? "edge" : "vertex";
 }
 
 // ---- positions and anchors ----------------------------------------------------
@@ -127,6 +128,24 @@ function pointsBounds(g: Geo & { kind: "points" }): [Vec3, Vec3] | null {
   return Number.isFinite(lo[0]) ? [lo, hi] : null;
 }
 
+// Bounds of the envs shown (native: of the whole network).
+function curvesBounds(g: Geo & { kind: "curves" }): [Vec3, Vec3] | null {
+  const lo: Vec3 = [Infinity, Infinity, Infinity], hi: Vec3 = [-Infinity, -Infinity, -Infinity];
+  for (let e = 0; e < g.numEdges; e++) {
+    if (!g.edgeVisible(e)) continue;
+    for (const i of g.edge(e)) {
+      const p = g.node(i);
+      for (let k = 0; k < 3; k++) {
+        lo[k] = Math.min(lo[k], p[k] - g.radius);
+        hi[k] = Math.max(hi[k], p[k] + g.radius);
+      }
+    }
+  }
+  return Number.isFinite(lo[0]) ? [lo, hi] : null;
+}
+
+export const itemsBounds = (g: Geo & { kind: "points" | "curves" }) => (g.kind === "points" ? pointsBounds(g) : curvesBounds(g));
+
 const center = (b: [Vec3, Vec3] | null): Vec3 =>
   b ? [(b[0][0] + b[1][0]) / 2, (b[0][1] + b[1][1]) / 2, (b[0][2] + b[1][2]) / 2] : [0, 0, 0];
 
@@ -136,6 +155,13 @@ export function elementPosition(scene: GeoLookup, mode: PickMode, e: ElementRef)
   if (!g) return [0, 0, 0];
   const k = pickedKind(g, mode);
   if (g.kind === "points") return k === "segment" || e.index >= g.count ? center(pointsBounds(g)) : g.point(e.index);
+  if (g.kind === "curves") {
+    if (k === "vertex") return e.index < g.numNodes ? g.node(e.index) : [0, 0, 0];
+    if (k === "segment") return center(curvesBounds(g));
+    if (e.index >= g.numEdges) return [0, 0, 0];
+    const [a, b] = g.edge(e.index);
+    return scale3(add3(g.node(a), g.node(b)), 0.5);
+  }
   switch (k) {
     case "vertex": return e.index < g.numVertices ? g.vertex(e.index) : [0, 0, 0];
     case "edge": {
@@ -193,6 +219,13 @@ function rayTriangle(r: Ray, a: Vec3, b: Vec3, c: Vec3): { bary: Vec3; point: Ve
   return { bary, point: add3(add3(scale3(a, bary[0]), scale3(b, bary[1])), scale3(c, bary[2])) };
 }
 
+function closestOnSegment(r: Ray, a: Vec3, b: Vec3): Vec3 {
+  const u = sub(b, a), w = sub(a, r.origin);
+  const uu = dot(u, u), ud = dot(u, r.dir), den = uu - ud * ud;
+  const t = den > 1e-12 ? (ud * dot(r.dir, w) - dot(u, w)) / den : 0;
+  return add3(a, scale3(u, Math.max(0, Math.min(1, t))));
+}
+
 const NO_ANCHOR = (): Anchor => ({ kind: "ground", object: 0, index: 0, bary: [0, 0, 0], point: [0, 0, 0] });
 
 // Exact hit of `ray` on the element under an id pixel.
@@ -215,8 +248,12 @@ export function refineHit(scene: GeoLookup, px: IdPixel, ray: Ray, groundHeight:
     return { valid: true, surface: { kind: "surface", object: px.object, index: px.element, bary: h.bary, point: h.point },
       point: h.point };
   }
-  const i = Math.floor(px.element / 12);
-  const a: Anchor = { kind: "point", object: px.object, index: i, bary: [0, 0, 0], point: [0, 0, 0] };
+  if (g.kind === "curves") {
+    if (px.element >= g.numEdges) return miss;
+    const [i, j] = g.edge(px.element), p = closestOnSegment(ray, g.node(i), g.node(j));
+    return { valid: true, surface: { kind: "fixed", object: px.object, index: px.element, bary: [0, 0, 0], point: p }, point: p };
+  }
+  const a: Anchor = { kind: "point", object: px.object, index: px.element, bary: [0, 0, 0], point: [0, 0, 0] };
   return { valid: true, surface: a, point: resolveAnchor(scene, a) };
 }
 
@@ -242,7 +279,8 @@ export function pickElement(scene: GeoLookup, cam: Camera, mode: PickMode, windo
     const g = scene.find(c.object);
     if (!g) return null;
     const k = pickedKind(g, mode);
-    if (g.kind === "points") return { object: c.object, index: k === "segment" ? 0 : Math.floor(c.element / 12) };
+    if (g.kind === "points") return { object: c.object, index: k === "segment" ? 0 : c.element };
+    if (g.kind === "curves" && k !== "vertex") return { object: c.object, index: k === "segment" ? 0 : c.element };
     if (k === "face") return { object: c.object, index: c.element };
     if (k === "segment") return { object: c.object, index: c.segment };
   }
@@ -280,10 +318,15 @@ export function pickElement(scene: GeoLookup, cam: Camera, mode: PickMode, windo
       const d = Math.hypot(cx - cursor[0], cy - cursor[1]);
       if (k === "face") consider(p.object, p.element, d);
       if (k === "segment") consider(p.object, g.segmentOfFace(p.element), d);
+    } else if (g.kind === "curves") {
+      if (p.element >= g.numEdges) continue;
+      const e = g.edge(p.element), [a, b] = e.map((i) => screen(g.node(i)));
+      if (k === "vertex") [a, b].forEach((s, i) => consider(p.object, e[i], Math.hypot(s[0] - cursor[0], s[1] - cursor[1])));
+      else if (k === "edge") consider(p.object, p.element, distToSegment(cursor, a, b));
+      else consider(p.object, 0, 0);
     } else {
-      const i = Math.floor(p.element / 12);
-      const s = screen(g.point(i));
-      consider(p.object, k === "segment" ? 0 : i, Math.hypot(s[0] - cursor[0], s[1] - cursor[1]));
+      const s = screen(g.point(p.element));
+      consider(p.object, k === "segment" ? 0 : p.element, Math.hypot(s[0] - cursor[0], s[1] - cursor[1]));
     }
   }
   return out;
@@ -339,8 +382,19 @@ export function boxSelect(scene: GeoLookup, cam: Camera, mode: PickMode, region:
             if (!xray || inside(scale3(add3(add3(p[0], p[1]), p[2]), 1 / 3))) push(id, g.segmentOfFace(f));
         }
       }
+    } else if (g.kind === "curves") {
+      for (const e of xray ? range(g.numEdges) : [...seen.get(id)!].sort((a, b) => a - b)) {
+        if (!g.edgeVisible(e)) continue;
+        const [i, j] = g.edge(e), a = inside(g.node(i)), b = inside(g.node(j));
+        if (k === "vertex") {
+          if (a) push(id, i);
+          if (b) push(id, j);
+        } else if (k === "edge") {
+          if (a && b) push(id, e);
+        } else if (a || b) push(id, 0);
+      }
     } else {
-      const cand = xray ? range(g.count) : [...new Set([...seen.get(id)!].map((f) => Math.floor(f / 12)))].sort((a, b) => a - b);
+      const cand = xray ? range(g.count) : [...seen.get(id)!].sort((a, b) => a - b);
       for (const i of cand)
         if (g.visible(i) && inside(g.point(i))) push(id, k === "segment" ? 0 : i);
     }

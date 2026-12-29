@@ -10,6 +10,10 @@ The scene is split by how often things change, so streaming stays cheap:
 
 - rigid meshes: body-local vertices and triangles once, then one pose per
   (instance, body) per frame (:class:`RigidMesh`);
+- deformable meshes (cloth, soft bodies) and curves (ropes, rods): triangles
+  and edges once, then every vertex per frame (:class:`DeformableMesh`,
+  :class:`Curves`), optionally colored by a value per element
+  (:class:`Quantity`);
 - boxes, points, polylines: small geometry, resent when it changes;
 - labels: world-anchored text, either fixed strings or VALUES formatted by
   the backend (``fmt``), so a stream carries numbers, not strings;
@@ -40,10 +44,11 @@ from __future__ import annotations
 
 import numpy as np
 
-__all__ = ["Scene", "Backend", "NativeBackend", "RigidMesh", "Boxes",
+__all__ = ["Scene", "Backend", "NativeBackend", "RigidMesh",
+           "DeformableMesh", "Curves", "Quantity", "Boxes",
            "Points", "Polyline", "Labels", "Material", "Light",
            "Background", "CameraSensor", "Images", "box_mesh", "skin",
-           "compose", "segment_palette", "as_scene"]
+           "compose", "segment_palette", "tet_surface", "as_scene"]
 
 
 def _host(a, dtype=np.float32) -> np.ndarray:
@@ -125,6 +130,25 @@ def compose(a, b):
     qv = aw * bv + bw * av + cross(av, bv)
     qw = aw * bw - (av * bv).sum(-1)[..., None]
     return cat([t, qv, qw], -1)
+
+
+def tet_surface(vertices, tets):
+    """The outer surface of a tetrahedral mesh: ``([T, 3] triangles, [T] the
+    tetrahedron behind each)``, wound outward at ``vertices`` ``[V, 3]`` and
+    numbered as the native viewer's volume meshes number theirs."""
+    x = _host(vertices).reshape(-1, 3)
+    tets = _host(tets, np.int64).reshape(-1, 4)
+    # Each face with the corner opposite to it.
+    f = tets[:, [[0, 1, 2, 3], [0, 1, 3, 2], [0, 2, 3, 1], [1, 2, 3, 0]]]
+    f = f.reshape(-1, 4)
+    _, inverse, count = np.unique(np.sort(f[:, :3], axis=1), axis=0,
+                                  return_inverse=True, return_counts=True)
+    outer = count[inverse.reshape(-1)] == 1
+    f, cell = f[outer], np.repeat(np.arange(len(tets)), 4)[outer]
+    a, b, c, d = (x[f[:, k]].astype(np.float64) for k in range(4))
+    inward = np.einsum("ij,ij->i", np.cross(b - a, c - a), d - a) > 0
+    f[inward, 1], f[inward, 2] = f[inward, 2], f[inward, 1].copy()
+    return f[:, :3].astype(np.uint32), cell
 
 
 # --------------------------------------------------------------------------
@@ -534,6 +558,237 @@ class RigidMesh(_Object):
         return attrs, arrays
 
 
+#: The colormaps of the native viewer (``rillfacet.colormap_names()``).
+COLORMAPS = ("viridis", "turbo", "coolwarm", "plasma", "magma", "inferno",
+             "cividis", "RdBu_r", "twilight", "jet", "gray")
+
+
+class Quantity:
+    """What an object is colored by: one number per element, e.g. a cloth's
+    speed, through a ``colormap`` (:data:`COLORMAPS`) spanning ``range``
+    ``(lo, hi)``, with a legend ``"<object>: <name> (<unit>)"``. Without a
+    range it spans the values: the current frame's, or all of a recording's.
+
+    ``on``: ``"vertex"`` (the default), ``"face"`` (meshes), ``"cell"`` (the
+    tetrahedra of a soft body, shown on its surface) or ``"edge"``
+    (curves)."""
+    ON = ("vertex", "face", "cell", "edge")
+
+    def __init__(self, name, on="vertex", *, range=None, colormap="viridis",
+                 unit=""):
+        if on not in self.ON:
+            raise ValueError(f"Quantity: on must be one of {self.ON}")
+        if colormap not in COLORMAPS:
+            raise ValueError(f"Quantity: no colormap {colormap!r}, "
+                             f"one of {COLORMAPS}")
+        self.name, self.on, self.unit = str(name), on, str(unit)
+        self.colormap = colormap
+        self.range = (None if range is None
+                      else (float(range[0]), float(range[1])))
+
+    @property
+    def label(self) -> str:
+        return f"{self.name} ({self.unit})" if self.unit else self.name
+
+    def state(self) -> dict:
+        # The surface of a soft body has no cells, only faces.
+        return dict(name=self.name, unit=self.unit, colormap=self.colormap,
+                    on="face" if self.on == "cell" else self.on,
+                    range=self.range)
+
+
+def _quantity(q, allowed, what):
+    """``q`` (a :class:`Quantity`, its name or None), checked."""
+    q = Quantity(q) if isinstance(q, str) else q
+    if q is not None and q.on not in allowed:
+        raise ValueError(f"{what}: a quantity on {q.on!r}, not one of "
+                         f"{allowed}")
+    return q
+
+
+def _reshape(a, shape, what):
+    """``a`` (numpy, or a torch tensor on any device) as float ``shape``."""
+    if not hasattr(a, "detach"):
+        a = np.asarray(a, np.float32)
+    if int(np.prod(a.shape)) != int(np.prod(shape)):
+        raise ValueError(f"{what}: expected {tuple(shape)}, "
+                         f"got {tuple(a.shape)}")
+    return a.reshape(shape)
+
+
+class _Deforming(_Object):
+    """Vertices that all move, for ``instances`` copies (envs) shifted
+    render-side by ``offsets``. ``vertices`` ``[instances, V, 3]`` and
+    ``values`` ``[instances, M]`` hold the latest state (references: numpy,
+    or torch on any device)."""
+
+    def __init__(self, scene, name, vertices, *, instances, offsets, color,
+                 instance_names, quantity, pick=None):
+        super().__init__(scene, name)
+        shape = np.shape(vertices)
+        if len(shape) not in (2, 3) or shape[-1] != 3:
+            raise ValueError(f"{type(self).__name__}: vertices must be "
+                             "[V, 3] or [instances, V, 3]")
+        I = shape[0] if len(shape) == 3 else 1
+        self.instances = I if instances is None else int(instances)
+        if I not in (1, self.instances):
+            raise ValueError(f"{type(self).__name__}: vertices of {I} "
+                             f"instances, not {self.instances}")
+        self.offsets = (np.zeros((self.instances, 3), np.float32)
+                        if offsets is None
+                        else _host(offsets).reshape(self.instances, 3))
+        self.instance_names = (list(instance_names)
+                               if instance_names is not None
+                               else [f"env{k}" for k in range(self.instances)])
+        self.color = _rgb(color)
+        self.quantity = quantity
+        #: The vertices shown, of those the setters take (None: all of them)
+        self._pick = pick
+        self._given = shape[-2]
+        self.num_vertices = self._given if pick is None else len(pick)
+        self._gathers: dict = {}
+        self.values = None
+        if I < self.instances:
+            vertices = np.broadcast_to(_host(vertices).reshape(1, -1, 3),
+                                       (self.instances, shape[-2], 3))
+        self.vertices = self._vertices(vertices)
+
+    def _gather(self, x, index, key):
+        """``x[:, index]``, on the device of ``x``."""
+        if hasattr(x, "detach"):
+            import torch
+            k = (key, str(x.device))
+            if k not in self._gathers:
+                self._gathers[k] = torch.as_tensor(index, device=x.device)
+            return x[:, self._gathers[k]]
+        return x[:, index]
+
+    def _vertices(self, v):
+        v = _reshape(v, (self.instances, self._given, 3),
+                     f"{self.name!r} vertices")
+        return v if self._pick is None else self._gather(v, self._pick, "v")
+
+    def _values(self, values):
+        """``values`` as ``[instances, M]`` for the elements drawn."""
+        if self.quantity is None:
+            raise ValueError(f"{self.name!r}: values need a quantity")
+        index = self._pick if self.quantity.on == "vertex" else None
+        n = self._given if index is not None else self.num_values
+        v = _reshape(values, (self.instances, n), f"{self.name!r} values")
+        return v if index is None else self._gather(v, index, "v")
+
+    @property
+    def num_values(self) -> int:
+        """Values per instance that the quantity needs."""
+        raise NotImplementedError
+
+    def set_vertices(self, vertices, values=None) -> None:
+        """Every vertex, ``[instances, V, 3]`` (one instance: ``[V, 3]``),
+        and with a quantity its ``values`` ``[instances, M]``."""
+        self.vertices = self._vertices(vertices)
+        if values is not None:
+            self.values = self._values(values)
+        self._changed("vertices")
+        if values is not None:
+            self._changed("values")
+
+    def set_values(self, values) -> None:
+        self.values = self._values(values)
+        self._changed("values")
+
+    def state(self):
+        attrs = dict(instances=self.instances, color=self.color,
+                     instance_names=self.instance_names,
+                     num_vertices=self.num_vertices,
+                     quantity=(None if self.quantity is None
+                               else self.quantity.state()))
+        arrays = dict(offsets=self.offsets, vertices=_host(self.vertices))
+        if self.values is not None:
+            arrays["values"] = _host(self.values)
+        return attrs, arrays
+
+
+class DeformableMesh(_Deforming):
+    """A triangle mesh whose vertices all move, e.g. cloth, or the outer
+    surface of a soft body (:meth:`Scene.soft_body`).
+
+    ``triangles`` ``[T, 3]`` index one instance's vertices; ``smooth``
+    interpolates normals over the mesh. An instance is one segment ("body")
+    in the viewers. ``quantity`` (a :class:`Quantity`, or just its name)
+    colors it by the ``values`` given with every
+    :meth:`~_Deforming.set_vertices`, one per vertex or face."""
+    kind = "mesh"
+
+    def __init__(self, scene, name, vertices, triangles, *, instances=None,
+                 offsets=None, color=(0.30, 0.58, 0.86), smooth=True,
+                 instance_names=None, quantity=None, _pick=None, _cells=None):
+        self.triangles = _host(triangles, np.uint32).reshape(-1, 3)
+        q = _quantity(quantity, ("vertex", "face") if _cells is None
+                      else ("vertex", "face", "cell"), "DeformableMesh")
+        #: Of a soft body: the tetrahedron behind each triangle
+        self.cells, self._num_cells = _cells or (None, 0)
+        self.smooth = bool(smooth)
+        super().__init__(scene, name, vertices, instances=instances,
+                         offsets=offsets, color=color,
+                         instance_names=instance_names, quantity=q,
+                         pick=_pick)
+        if self.triangles.max(initial=0) >= max(self.num_vertices, 1):
+            raise ValueError(f"DeformableMesh {name!r}: triangle index out "
+                             "of range")
+
+    @property
+    def num_values(self) -> int:
+        return dict(vertex=self.num_vertices, face=len(self.triangles),
+                    cell=self._num_cells)[self.quantity.on]
+
+    def _values(self, values):
+        v = super()._values(values)
+        return (self._gather(v, self.cells, "c")
+                if self.quantity.on == "cell" else v)
+
+    def segment_names(self) -> list:
+        return [self.name] if self.instances == 1 else self.instance_names
+
+    def state(self):
+        attrs, arrays = super().state()
+        return (dict(attrs, smooth=self.smooth),
+                dict(arrays, triangles=self.triangles))
+
+
+class Curves(_Deforming):
+    """Tubes of ``radius`` along edges between moving vertices: ropes, rods,
+    cables. ``edges`` ``[E, 2]`` index one instance's vertices (default: one
+    rope through all of them). ``quantity`` colors them by a value per vertex
+    or per edge, as :class:`DeformableMesh`."""
+    kind = "curves"
+
+    def __init__(self, scene, name, vertices, edges=None, *, radius=0.01,
+                 instances=None, offsets=None, color=(0.30, 0.58, 0.86),
+                 instance_names=None, quantity=None):
+        n = np.shape(vertices)[-2]
+        self.edges = (np.stack([np.arange(n - 1), np.arange(1, n)], 1)
+                      .astype(np.uint32) if edges is None
+                      else _host(edges, np.uint32).reshape(-1, 2))
+        if self.edges.max(initial=0) >= max(n, 1):
+            raise ValueError(f"Curves {name!r}: edge index out of range")
+        self.radius = float(radius)
+        super().__init__(scene, name, vertices, instances=instances,
+                         offsets=offsets, color=color,
+                         instance_names=instance_names,
+                         quantity=_quantity(quantity, ("vertex", "edge"),
+                                            "Curves"))
+
+    @property
+    def num_values(self) -> int:
+        return (self.num_vertices if self.quantity.on == "vertex"
+                else len(self.edges))
+
+    def state(self):
+        attrs, arrays = super().state()
+        return (dict(attrs, radius=self.radius),
+                dict(arrays, edges=self.edges))
+
+
 class Boxes(_Object):
     """Axis-aligned boxes ``lo``/``hi`` ``[n, 3]``, one color or one per
     box."""
@@ -563,17 +818,26 @@ class Boxes(_Object):
 
 
 class Points(_Object):
-    """Spheres at ``points`` ``[n, 3]``."""
+    """Spheres at ``points`` ``[n, 3]``, all of one ``radius`` or each of its
+    own (``radii`` ``[n]``). With a ``quantity`` (a :class:`Quantity` or its
+    name) they are colored by the ``values`` ``[n]`` given with the points."""
     kind = "points"
 
-    def __init__(self, scene, name, points, color, radius):
+    def __init__(self, scene, name, points, color, radius, quantity=None):
         super().__init__(scene, name)
         self.points = _host(points).reshape(-1, 3)
         self.color, self.radius = _rgb(color), float(radius)
-        self.radii = None
+        self.quantity = _quantity(quantity, ("vertex",), "Points")
+        self.radii = self.values = None
 
-    def set_points(self, points, radii=None) -> None:
-        self.points = _host(points).reshape(-1, 3)
+    def set_points(self, points, radii=None, values=None) -> None:
+        p = _host(points).reshape(-1, 3)
+        if values is not None:
+            if self.quantity is None:
+                raise ValueError(f"{self.name!r}: values need a quantity")
+            values = _reshape(_host(values), (len(p),),
+                              f"{self.name!r} values")
+        self.points, self.values = p, values
         self.radii = None if radii is None else _host(radii).reshape(-1)
         self._changed("points")
 
@@ -581,7 +845,11 @@ class Points(_Object):
         arrays = dict(points=self.points)
         if self.radii is not None:
             arrays["radii"] = self.radii
-        return dict(color=self.color, radius=self.radius), arrays
+        if self.values is not None:
+            arrays["values"] = self.values
+        return (dict(color=self.color, radius=self.radius,
+                     quantity=(None if self.quantity is None
+                               else self.quantity.state())), arrays)
 
 
 class Polyline(_Object):
@@ -960,7 +1228,7 @@ class CameraSensor(_Object):
 class Backend:
     """What a scene sends its changes to. ``create`` gets a new object,
     ``update`` the object and what changed ("poses", "colors",
-    "visibility", "materials", "boxes", "points", "values", "texts",
+    "visibility", "materials", "vertices", "boxes", "points", "values", "texts",
     "light", "background", "pose", "lens", "display"), ``remove`` its
     name. Backends skip
     the object kinds they do not draw. ``draw_overlay`` is called once per
@@ -1045,8 +1313,32 @@ class Scene:
               colors=None) -> Boxes:
         return self._add(Boxes(self, name, lo, hi, color, colors))
 
-    def points(self, name, points, color, radius) -> Points:
-        return self._add(Points(self, name, points, color, radius))
+    def deformable_mesh(self, name, vertices, triangles,
+                        **kw) -> DeformableMesh:
+        """Cloth, or any mesh whose vertices all move."""
+        return self._add(DeformableMesh(self, name, vertices, triangles, **kw))
+
+    def soft_body(self, name, vertices, tets, *, smooth=False,
+                  color=(0.42, 0.66, 0.72), **kw) -> DeformableMesh:
+        """The outer surface of tetrahedra ``tets`` ``[C, 4]``. Its setters
+        take ALL vertices of the tetrahedral mesh (and values per vertex, or
+        per tetrahedron with ``Quantity(on="cell")``); only the surface is
+        kept, sent and recorded."""
+        n = np.shape(vertices)[-2]
+        rest = _host(vertices).reshape(-1, n, 3)[0]
+        tris, cells = tet_surface(rest, tets)
+        pick, index = np.unique(tris, return_inverse=True)
+        return self._add(DeformableMesh(
+            self, name, vertices, index.reshape(-1, 3), smooth=smooth,
+            color=color, _pick=pick.astype(np.int64),
+            _cells=(cells, len(_host(tets, np.int64).reshape(-1, 4))), **kw))
+
+    def curves(self, name, vertices, edges=None, **kw) -> Curves:
+        """Ropes, rods, cables."""
+        return self._add(Curves(self, name, vertices, edges, **kw))
+
+    def points(self, name, points, color, radius, quantity=None) -> Points:
+        return self._add(Points(self, name, points, color, radius, quantity))
 
     def polyline(self, name, points, color, radius,
                  closed=False) -> Polyline:
@@ -1093,9 +1385,10 @@ class Scene:
 
 
 class NativeBackend(Backend):
-    """Mirrors a :class:`Scene` into an ``rillfacet.Viewer``: rigid meshes
-    and boxes become segmented surface meshes, points and polylines point
-    clouds and curves, labels overlay text. Display defaults
+    """Mirrors a :class:`Scene` into an ``rillfacet.Viewer``: rigid and
+    deformable meshes and boxes become segmented surface meshes, points
+    point clouds, curves and polylines curve networks, labels overlay
+    text. Display defaults
     (:meth:`_Object.set_display`) set the structures' visible / opacity.
     :meth:`structure` returns the viewer structure behind an object for
     native-only features (picking, the inspector)."""
@@ -1105,6 +1398,7 @@ class NativeBackend(Backend):
         self.v = viewer
         self._native = native
         self._skin_cache: dict = {}        # rigid mesh name -> device arrays
+        self._colored: set = set()         # objects colored by their quantity
 
     def structure(self, name: str):
         return self.v.scene.get(name)
@@ -1132,6 +1426,21 @@ class NativeBackend(Backend):
                 m.set_segment_color(s, _rgb(obj.segment_colors[s]))
                 if not obj.segment_visible[s]:
                     m.set_segment_visible(s, False)
+        elif isinstance(obj, DeformableMesh):
+            m = sc.add_mesh(obj.name)
+            T = len(obj.triangles)
+            m.set_geometry(self._world(obj),
+                           self._instanced(obj, obj.triangles))
+            m.set_segments((T * np.arange(obj.instances + 1))
+                           .astype(np.uint32), obj.segment_names())
+            m.smooth_shading, m.color = obj.smooth, obj.color
+            self._color_by(m, obj)
+        elif isinstance(obj, Curves):
+            c = sc.add_curves(obj.name)
+            c.set_nodes(self._world(obj))
+            c.set_edges(self._instanced(obj, obj.edges))
+            c.color, c.radius = obj.color, obj.radius
+            self._color_by(c, obj)
         elif isinstance(obj, Boxes):
             m = sc.add_mesh(obj.name)
             m.set_geometry(*box_mesh(obj.lo, obj.hi))
@@ -1141,6 +1450,7 @@ class NativeBackend(Backend):
             p = sc.add_points(obj.name)
             p.set_points(obj.points, obj.radii)
             p.color, p.radius = obj.color, obj.radius
+            self._color_by(p, obj)
         elif isinstance(obj, Polyline):
             c = sc.add_curves(obj.name)
             c.set_polyline(obj.points, obj.closed)
@@ -1168,6 +1478,13 @@ class NativeBackend(Backend):
             elif what == "visibility":
                 for i in range(obj.num_segments):
                     s.set_segment_visible(i, bool(obj.segment_visible[i]))
+        elif isinstance(obj, (DeformableMesh, Curves)):
+            if what == "vertices":
+                set_ = (s.set_positions if isinstance(obj, DeformableMesh)
+                        else s.set_nodes)
+                set_(self._world(obj))
+            elif what == "values":
+                self._color_by(s, obj)
         elif isinstance(obj, Boxes):
             verts, tris = box_mesh(obj.lo, obj.hi)
             if s.num_vertices == len(verts):
@@ -1177,11 +1494,13 @@ class NativeBackend(Backend):
             self._box_colors(s, obj)
         elif isinstance(obj, Points):
             s.set_points(obj.points, obj.radii)
+            self._color_by(s, obj)
         elif isinstance(obj, Polyline):
             s.set_polyline(obj.points, obj.closed)
 
     def remove(self, name: str) -> None:
         self._skin_cache.pop(name, None)
+        self._colored.discard(name)
         if self.structure(name) is not None:
             self.v.scene.remove(name)
 
@@ -1200,6 +1519,39 @@ class NativeBackend(Backend):
                 ov.text(text, (float(a[0]), float(a[1]), float(a[2])), **kw)
 
     # -- helpers ------------------------------------------------------------
+
+    def _color_by(self, s, obj) -> None:
+        """Colors ``s`` by the values of ``obj``, if it has any. The color
+        source is set only when that changes: the user may pick another."""
+        q = obj.quantity
+        if q is None:
+            return
+        if obj.values is None:
+            if obj.name in self._colored:
+                self._colored.discard(obj.name)
+                s.color_source = self._native.ColorSource.Uniform
+            return
+        kind = dict(vertex="Vertex", edge="Edge").get(q.on, "Face")
+        s.add_scalar(q.label, getattr(self._native.ElementKind, kind),
+                     _host(obj.values).reshape(-1))
+        if obj.name not in self._colored:
+            self._colored.add(obj.name)
+            s.color_quantity, s.colormap = q.label, q.colormap
+            if q.range is not None:
+                s.range = q.range
+            s.color_source = self._native.ColorSource.Quantity
+
+    @staticmethod
+    def _world(obj) -> np.ndarray:
+        """``[instances * V, 3]`` vertices, grid offsets applied."""
+        return (_host(obj.vertices) + obj.offsets[:, None, :]).reshape(-1, 3)
+
+    @staticmethod
+    def _instanced(obj, index) -> np.ndarray:
+        """One instance's ``[n, k]`` vertex indices for all of them."""
+        first = obj.num_vertices * np.arange(obj.instances, dtype=np.uint32)
+        return (index[None] + first[:, None, None]).reshape(
+            -1, index.shape[1]).astype(np.uint32)
 
     def _box_colors(self, m, obj: Boxes) -> None:
         if obj.colors is None:

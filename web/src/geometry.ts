@@ -7,9 +7,12 @@
 //               face = k * T + t, edge = k * E + e (per-instance edges in
 //               first-seen order, SurfaceMesh::build_edges), segment
 //               ("body") = k * B + b, named "<instance>/<body>"
+//   mesh        (deformable) numbered likewise, a segment per instance
+//   curves      a curve network: node = k * V + v, edge = k * E + e
+//   polyline    a curve network of one chain
 //   boxes       box_mesh(): vertex = 8 * box + corner, face = 12 * box + t,
 //               one segment
-//   points      a point cloud: point i (drawn as a box on the web)
+//   points      a point cloud: point i
 //
 // Positions are world space with the display grid offsets applied.
 import { type Vec3 } from "./math";
@@ -33,8 +36,16 @@ export interface MeshGeo {
   segmentName(s: number): string;
   segmentVisible(s: number): boolean;
   faceVisible(f: number): boolean;
-  instanceOf?(s: number): number; // rigid: env of a segment
+  instanceOf?(s: number): number; // env of a segment
 }
+
+// The numbers an object is colored by (scene_api.Quantity), one per element.
+export interface QuantityInfo {
+  name: string; unit: string; on: "vertex" | "face" | "edge"; colormap: string; range: [number, number] | null;
+}
+export interface Values { info: QuantityInfo; data: Float32Array | null }
+
+export const quantityLabel = (q: QuantityInfo) => (q.unit ? `${q.name} (${q.unit})` : q.name);
 
 export interface PointsGeo {
   kind: "points";
@@ -46,7 +57,19 @@ export interface PointsGeo {
   visible(i: number): boolean;
 }
 
-export type Geo = MeshGeo | PointsGeo;
+export interface CurvesGeo {
+  kind: "curves";
+  name: string;
+  id: number;
+  numNodes: number;
+  numEdges: number;
+  radius: number;
+  node(i: number): Vec3;
+  edge(e: number): [number, number];
+  edgeVisible(e: number): boolean;
+}
+
+export type Geo = (MeshGeo | PointsGeo | CurvesGeo) & { values?: Values | null };
 
 // Unique edges of a triangle list in first-seen order (SurfaceMesh::build_edges).
 export function buildEdges(tris: ArrayLike<number>, nf: number) {
@@ -255,12 +278,192 @@ export class RigidGeo implements MeshGeo {
   }
 }
 
+// Vertices [instances * V, 3] shifted by their instance's display offset.
+function shifted(v: ArrayLike<number>, offsets: Float32Array, V: number, out: Float32Array) {
+  for (let i = 0; i < out.length; i++) out[i] = v[i] + offsets[3 * Math.floor(i / (3 * V)) + (i % 3)];
+}
+
+// A deformable mesh: cloth, or the surface of a soft body.
+export class SurfaceGeo implements MeshGeo {
+  readonly kind = "mesh";
+  readonly V: number; // vertices per instance
+  readonly T: number; // faces per instance
+  readonly instances: number;
+  readonly smooth: boolean;
+  readonly tris: Uint32Array; // of one instance
+  readonly offsets: Float32Array; // [instances, 3]
+  readonly pos: Float32Array; // world
+  userHidden: Uint8Array; // per segment (H)
+  isolated = -1; // instance shown alone (-1: all; -2: none)
+  ready = false; // has vertices
+  values: Values | null = null;
+  private edgeTable: ReturnType<typeof buildEdges> | null = null;
+  private instanceNames: string[];
+
+  constructor(readonly name: string, readonly id: number, o: SceneObject) {
+    this.instances = o.attrs.instances;
+    this.V = o.attrs.num_vertices;
+    this.smooth = o.attrs.smooth;
+    this.instanceNames = o.attrs.instance_names;
+    this.tris = Uint32Array.from(o.arrays.triangles.data as ArrayLike<number>);
+    this.T = this.tris.length / 3;
+    this.offsets = Float32Array.from(o.arrays.offsets.data as ArrayLike<number>);
+    this.pos = new Float32Array(3 * this.V * this.instances);
+    this.userHidden = new Uint8Array(this.instances);
+  }
+
+  setVertices(v: ArrayLike<number>) {
+    shifted(v, this.offsets, this.V, this.pos);
+    this.ready = true;
+  }
+
+  get edges() { return (this.edgeTable ??= buildEdges(this.tris, this.T)); }
+  private get E() { return this.edges.edges.length / 2; }
+  get numVertices() { return this.instances * this.V; }
+  get numFaces() { return this.instances * this.T; }
+  get numEdges() { return this.instances * this.E; }
+  get numSegments() { return this.instances; }
+  vertex(i: number): Vec3 { return [this.pos[3 * i], this.pos[3 * i + 1], this.pos[3 * i + 2]]; }
+
+  face(f: number): [number, number, number] {
+    const k = Math.floor(f / this.T), t = 3 * (f - k * this.T), o = k * this.V;
+    return [this.tris[t] + o, this.tris[t + 1] + o, this.tris[t + 2] + o];
+  }
+
+  faceEdge(f: number, c: number) {
+    const k = Math.floor(f / this.T);
+    return this.edges.faceEdges[3 * (f - k * this.T) + c] + k * this.E;
+  }
+
+  edge(e: number): [number, number] {
+    const k = Math.floor(e / this.E), i = 2 * (e - k * this.E), o = k * this.V;
+    return [this.edges.edges[i] + o, this.edges.edges[i + 1] + o];
+  }
+
+  segmentOfFace(f: number) { return Math.floor(f / this.T); }
+  segmentOfVertex(v: number) { return Math.floor(v / this.V); }
+  segmentFaces(s: number): [number, number] { return [s * this.T, (s + 1) * this.T]; }
+  segmentName(s: number) { return this.instances === 1 ? this.name : this.instanceNames[s]; }
+  instanceOf(s: number) { return s; }
+  segmentVisible(s: number) { return !this.userHidden[s] && (this.isolated === -1 || s === this.isolated); }
+  faceVisible(f: number) { return this.segmentVisible(this.segmentOfFace(f)); }
+
+  bounds(): [Vec3, Vec3] | null {
+    const lo: Vec3 = [Infinity, Infinity, Infinity], hi: Vec3 = [-Infinity, -Infinity, -Infinity];
+    for (let k = 0; this.ready && k < this.instances; k++) {
+      if (!this.segmentVisible(k)) continue;
+      for (let i = 3 * k * this.V; i < 3 * (k + 1) * this.V; i++) {
+        const x = this.pos[i], c = i % 3;
+        if (x < lo[c]) lo[c] = x;
+        if (x > hi[c]) hi[c] = x;
+      }
+    }
+    return lo[0] <= hi[0] ? [lo, hi] : null;
+  }
+
+  // Area-weighted normals per vertex, not normalized (as mesh.wgsl's vertex_normal).
+  normals(): Float32Array {
+    const p = this.pos, t = this.tris, n = new Float32Array(p.length);
+    for (let k = 0; k < this.instances; k++) {
+      const o = k * this.V;
+      for (let f = 0; f < t.length; f += 3) {
+        const a = 3 * (t[f] + o), b = 3 * (t[f + 1] + o), c = 3 * (t[f + 2] + o);
+        const ux = p[b] - p[a], uy = p[b + 1] - p[a + 1], uz = p[b + 2] - p[a + 2];
+        const wx = p[c] - p[a], wy = p[c + 1] - p[a + 1], wz = p[c + 2] - p[a + 2];
+        const x = uy * wz - uz * wy, y = uz * wx - ux * wz, z = ux * wy - uy * wx;
+        for (const v of [a, b, c]) {
+          n[v] += x;
+          n[v + 1] += y;
+          n[v + 2] += z;
+        }
+      }
+    }
+    return n;
+  }
+
+  // Flat-edge bits of every face at the current vertices.
+  flatMask(angle: number): Uint8Array {
+    const mask = new Uint8Array(this.numFaces);
+    for (let k = 0; k < this.instances; k++)
+      mask.set(flatEdgeMask(this.tris, this.T, (i) => this.vertex(k * this.V + i), this.edges, angle), k * this.T);
+    return mask;
+  }
+}
+
+// Ropes and rods, or a polyline.
+export class CurveGeo implements CurvesGeo {
+  readonly kind = "curves";
+  instances = 1;
+  nodes = new Float32Array(0); // world
+  edges = new Uint32Array(0); // pairs, of all instances
+  offsets = new Float32Array(3); // [instances, 3]
+  radius: number;
+  isolated = -1; // instance shown alone (-1: all; -2: none)
+  ready = false;
+  values: Values | null = null;
+  private closed: boolean | null = null; // a polyline
+
+  constructor(readonly name: string, readonly id: number, o: SceneObject) {
+    this.radius = o.attrs.radius;
+    if (o.kind === "polyline") {
+      this.closed = o.attrs.closed;
+      return;
+    }
+    const e = o.arrays.edges.data, V = o.attrs.num_vertices;
+    this.instances = o.attrs.instances;
+    this.offsets = Float32Array.from(o.arrays.offsets.data as ArrayLike<number>);
+    this.nodes = new Float32Array(3 * V * this.instances);
+    this.edges = new Uint32Array(e.length * this.instances).map((_, i) => e[i % e.length] + V * Math.floor(i / e.length));
+  }
+
+  setNodes(v: ArrayLike<number>) {
+    if (this.closed !== null && v.length !== this.nodes.length) {
+      const n = v.length / 3, e: number[] = [];
+      for (let i = 0; i + 1 < n; i++) e.push(i, i + 1);
+      if (this.closed && n > 2) e.push(n - 1, 0);
+      this.nodes = new Float32Array(v.length);
+      this.edges = Uint32Array.from(e);
+    }
+    shifted(v, this.offsets, this.nodes.length / 3 / this.instances, this.nodes);
+    this.ready = true;
+  }
+
+  get numNodes() { return this.nodes.length / 3; }
+  get numEdges() { return this.edges.length / 2; }
+  node(i: number): Vec3 { return [this.nodes[3 * i], this.nodes[3 * i + 1], this.nodes[3 * i + 2]]; }
+  edge(e: number): [number, number] { return [this.edges[2 * e], this.edges[2 * e + 1]]; }
+
+  // The edges shown: [first, count].
+  shown(): [number, number] {
+    const n = this.numEdges / this.instances;
+    if (!this.ready || this.isolated < -1) return [0, 0];
+    return this.isolated < 0 ? [0, this.numEdges] : [this.isolated * n, n];
+  }
+
+  edgeVisible(e: number) {
+    const [first, n] = this.shown();
+    return e >= first && e < first + n;
+  }
+
+  bounds(): [Vec3, Vec3] | null {
+    const lo: Vec3 = [Infinity, Infinity, Infinity], hi: Vec3 = [-Infinity, -Infinity, -Infinity];
+    const [first, n] = this.shown();
+    if (!n) return null;
+    const V = this.numNodes / this.instances, all = n === this.numEdges, k = all ? 0 : first / n;
+    for (let i = 3 * k * V; i < 3 * (all ? this.numNodes : (k + 1) * V); i++) {
+      lo[i % 3] = Math.min(lo[i % 3], this.nodes[i] - this.radius);
+      hi[i % 3] = Math.max(hi[i % 3], this.nodes[i] + this.radius);
+    }
+    return [lo, hi];
+  }
+}
+
 export const BOX_CORNERS = [0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 0, 0, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1];
 export const BOX_TRIS = [0, 3, 2, 0, 2, 1, 4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4, 1, 2, 6, 1, 6, 5,
   2, 3, 7, 2, 7, 6, 3, 0, 4, 3, 4, 7];
 
-// Axis-aligned boxes as one mesh (scene_api.box_mesh), or the boxes the web
-// draws for a point cloud. `hidden` boxes belong to envs not shown.
+// Axis-aligned boxes as one mesh (scene_api.box_mesh). `hidden` boxes belong
+// to envs not shown.
 export class BoxGeo implements MeshGeo {
   readonly kind = "mesh";
   pos = new Float32Array(0); // [8n, 3]
@@ -313,13 +516,14 @@ export class BoxGeo implements MeshGeo {
   }
 }
 
-// A point cloud (drawn as boxes: face f belongs to point floor(f / 12)).
+// A point cloud.
 export class PointsGeoImpl implements PointsGeo {
   readonly kind = "points";
   points = new Float32Array(0);
   radii: Float32Array | null = null;
   defaultRadius = 0.01;
   hidden: Uint8Array = new Uint8Array(0);
+  values: Values | null = null;
 
   constructor(readonly name: string, readonly id: number) {}
 

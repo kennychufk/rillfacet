@@ -10,6 +10,7 @@
 // The cameras switch shows a scene's Images (cameras.ts) in every mode; off,
 // the server sends this client none.
 import "./style.css";
+import "./legend.css";
 import { CameraPanel, imagesInfo, type ImagesInfo } from "./cameras";
 import { LiveHistory, Panel, type SeriesSource, type StreamStats } from "./panel";
 import { type Arr, decode } from "./protocol";
@@ -23,6 +24,7 @@ import { Hud } from "./hud";
 import { envOutcome, OUTCOMES, Replay, type ChunkMsg, type ImagesMsg, type ReplayMsg } from "./replay";
 import { type EvalEntry, type Mode, Timeline } from "./timeline";
 import { DisplayPanel } from "./display";
+import { LegendView } from "./legend";
 
 const STREAM = "live";
 
@@ -40,6 +42,7 @@ const evalBtn = $<HTMLButtonElement>("eval");
 const camsBox = $<HTMLInputElement>("cams");
 const evalSetSel = $<HTMLSelectElement>("evalset");
 const cameras = new CameraPanel($("cameras"));
+const legend = new LegendView($("legend"));
 
 const stats: StreamStats & { mode: Mode; replay: unknown; focus: number; isolated: number; cameras: CameraPanel; backend: string } = {
   status: "connecting", name: "", time: null, frames: 0, dropped: 0, fps: 0, lastFrameAt: 0,
@@ -126,8 +129,7 @@ function showScene(msg: SceneMsg) {
     ix.selection.clear();
     ix.changed();
   }
-  const rigid = renderer!.rigidInfo();
-  numEnvs = rigid ? rigid.instances : 0;
+  numEnvs = renderer!.envInfo()?.instances ?? 0;
   if (msg.camera) sceneCamera = msg.camera;
   if (msg.camera && !cameraSet) {
     renderer!.camera.lookAt(msg.camera[0], msg.camera[1]);
@@ -140,10 +142,11 @@ function showScene(msg: SceneMsg) {
   dirty = true;
 }
 
-// A scene without a camera: frame the body origins of the first poses.
+// A scene without a camera: frame the body origins of the first poses, or
+// everything if only vertices move. After applyFrame().
 function frameOnce(objects: Record<string, Record<string, Arr>>) {
   if (cameraSet) return;
-  const off = renderer!.rigidInfo()?.offsets;
+  const off = renderer!.envInfo()?.offsets; // of a rigid mesh, if there are poses
   const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
   for (const f of Object.values(objects)) {
     const p = f.poses;
@@ -157,6 +160,8 @@ function frameOnce(objects: Record<string, Record<string, Arr>>) {
           hi[k] = Math.max(hi[k], x);
         }
   }
+  if (!Number.isFinite(lo[0]) && Object.values(objects).some((f) => f.vertices))
+    renderer!.bounds()?.forEach((p, i) => p.forEach((x, k) => ((i ? hi : lo)[k] = x)));
   if (!Number.isFinite(lo[0])) return;
   const c: Vec3 = [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2];
   const r = Math.max(0.5, Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]) / 2);
@@ -169,10 +174,10 @@ function frameOnce(objects: Record<string, Record<string, Arr>>) {
 // -- focus / isolate ----------------------------------------------------------
 
 function envCenter(env: number): Vec3 | null {
-  const r = renderer?.rigidInfo();
+  const r = renderer?.envInfo();
   if (!r || env < 0 || env >= r.instances) return null;
   const c: Vec3 = sceneCamera ? sceneCamera[1] : [0, 0, 1];
-  return [r.offsets[4 * env] + c[0], r.offsets[4 * env + 1] + c[1], r.offsets[4 * env + 2] + c[2]];
+  return c.map((x, k) => r.offsets[r.stride * env + k] + x) as Vec3;
 }
 
 function flyTo(target: Vec3, distance: number) {
@@ -195,7 +200,7 @@ function applyEnvState() {
 // An env picked in the panel: select its bodies and fly there (none: back
 // to the scene's view).
 function focusEnv(env: number) {
-  const r = renderer?.rigidInfo();
+  const r = renderer?.envInfo();
   if (r && ix && env >= 0 && env < r.instances)
     ix.selectSegments(r.id, Array.from({ length: r.bodies }, (_, b) => env * r.bodies + b));
   stats.focus = env;
@@ -428,8 +433,8 @@ function applyReplay(all = false) {
   if (!r || !renderer) return;
   if (all) r.resetCache();
   const s = r.sample(timeline.t, all);
-  frameOnce(s.objects);
   renderer.applyFrame(s.objects);
+  frameOnce(s.objects);
   showReplaySheet();
   // The episode's summary rates and means as the batch numbers.
   for (const [k, v] of Object.entries(r.msg.summary.batch ?? {}))
@@ -476,8 +481,8 @@ function onFrame(msg: {
   stats.lastFrameAt = now;
   stats.frames++;
   stats.time = msg.time;
-  frameOnce(msg.objects);
   renderer!.applyFrame(msg.objects);
+  frameOnce(msg.objects);
   liveChannels = msg.channels;
   history.push(msg.channels, numEnvs);
   refreshPanel();
@@ -489,6 +494,7 @@ function connect() {
   stats.status = "connecting";
   ws = new WebSocket(url);
   ws.binaryType = "arraybuffer";
+  ws.onopen = () => (replayRequests = 0); // not at "hello": a request may be out by then
   ws.onmessage = (ev) => {
     if (!(ev.data instanceof ArrayBuffer)) return;
     const msg = decode(ev.data);
@@ -500,7 +506,6 @@ function connect() {
       hasEvals = !!msg.replay?.evals;
       accepts = msg.accepts ?? [];
       subscribed = false;
-      replayRequests = 0;
       if (camsOn) send({ type: "images", on: true }); // a new connection
       timeline.setAvailable(hasLive, hasRing, hasEvals);
       stats.status = hasLive ? "waiting for the scene" : "replay";
@@ -630,6 +635,7 @@ function loop(now: number) {
   if (document.body.classList.contains("bare")) dirty = true;
   if (renderer && dirty) {
     renderer.render();
+    legend.update(renderer.legends());
     dirty = false;
     hud?.rendered(now);
   }

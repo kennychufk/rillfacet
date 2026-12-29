@@ -23,8 +23,10 @@ Messages (``type``):
   "attrs", "arrays"}], ``camera``, ``channels`` — a ``Scene.snapshot()`` —
   and ``info`` (``Stream.info``, e.g. ``envs`` shown and ``env_total``).
 - ``frame``: ``stream``, ``seq``, ``time``, ``scene_version``, ``objects``
-  {name: {field: array}} (the whole dynamic state: rigid ``poses``, box
-  ``lo``/``hi``/``colors``, label ``values``, ``points``), ``channels``.
+  {name: {field: array}} (the whole dynamic state: rigid ``poses``, mesh and
+  curve ``vertices`` [n, V, 3] and ``values`` [n, M], box
+  ``lo``/``hi``/``colors``, label ``values``, ``points`` with ``radii`` and
+  ``values``), ``channels``.
 - ``event``: ``level``, ``text``.
 - ``images``: ``stream``, ``seq`` (of the frame it follows), ``time``,
   ``images`` {name: {"shape" [n, C, H, W], "data" uint8: one JPEG sheet, a
@@ -38,11 +40,14 @@ Messages (``type``):
   ``objects``, ``camera``), ``tracks`` [{"object", "field", "t" int32 [K],
   and "values" [K, ...], for poses "pose" {"samples", "envs", "bodies",
   "static_mask", "static_poses", "pos_lo", "pos_span", "chunk", "chunks"},
+  for vertices and their values "quant" {"samples", "shape" [n, M, C],
+  "bits", "lo" [C], "span", "chunks"}: sample = q / (2^bits - 1) * span + lo,
   for images "images" {"samples", "shape" [n, C, H, W]}}]. See
   :mod:`rillfacet.web.replay`.
 - ``replay_chunk``: ``id``, ``track``, ``start``, ``count``, ``shape``
   [n, moving bodies, 7], ``data`` (uint8: zlib of int16 samples,
-  delta-coded along time).
+  delta-coded along time); of a "quant" track [n, M, C] and a chunk of
+  :func:`rillfacet.web.record.encode_samples`.
 - ``replay_images``: ``id``, ``track``, ``start``, ``sizes`` int32 [n],
   ``data`` (uint8: the ``n`` JPEG sheets of samples ``start``..., one after
   the other).

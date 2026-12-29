@@ -1,12 +1,13 @@
 // Vite build of the rillfacet web client into the Python package, where the
 // training process's server (rillfacet.web.server) serves it.
 //
-// WGSL: `import src from "./shaders/rigid.wgsl?style=matcap"` yields the
-// shader source with the repo's `#include "common/..."` / `#include STYLE`
-// resolved exactly like src/rillfacet/shader_library.cpp does (STYLE =
-// shaders/styles/<style>.wgsl, default studio), so the browser shades with
-// the same code as the native viewer. The WebGL2 renderer's GLSL ports
+// WGSL: `import src from "./shaders/rigid.wgsl"` yields the shader source with
+// the repo's `#include "common/..."` resolved exactly like
+// src/rillfacet/shader_library.cpp does, so the browser shades with the same
+// code as the native viewer. `#include STYLE` stays: the WebGPU renderer puts
+// one of shaders/styles there. The WebGL2 renderer's GLSL ports
 // (src/gl/shaders/*.glsl) resolve the same way; their comments are stripped.
+// `virtual:colormaps` holds the native colormaps (src/colormaps.ts).
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,35 +16,48 @@ import { build, defineConfig, type Plugin } from "vite";
 const here = dirname(fileURLToPath(import.meta.url));
 const SHADERS = resolve(here, "../shaders");
 const GLSL = resolve(here, "src/gl/shaders");
+const COLORMAPS = resolve(here, "../src/rillfacet/colormap_data.inc");
 
-function resolveIncludes(path: string, style: string, depth = 0, deps: string[] = []): string {
+function resolveIncludes(path: string, depth = 0, deps: string[] = []): string {
   if (depth > 16) throw new Error(`include depth exceeded at ${path}`);
   deps.push(path);
   return readFileSync(path, "utf8")
     .split("\n")
     .map((line) => {
-      const m = line.match(/^\s*#include\s+(?:"([^"]+)"|(STYLE))\s*$/);
+      const m = line.match(/^\s*#include\s+"([^"]+)"\s*$/);
       if (!m) return line;
-      // Quoted: next to the including file first, then the shared shaders/.
-      const local = m[1] ? resolve(dirname(path), m[1]) : "";
-      const shared = path.endsWith(".glsl") ? resolve(GLSL, m[1] ?? `styles/${style}.glsl`) : resolve(SHADERS, m[1] ?? `styles/${style}.wgsl`);
-      const target = local && existsSync(local) ? local : shared;
-      return resolveIncludes(target, style, depth + 1, deps);
+      // Next to the including file first, then the shared shaders/.
+      const local = resolve(dirname(path), m[1]);
+      return resolveIncludes(existsSync(local) ? local : resolve(path.endsWith(".glsl") ? GLSL : SHADERS, m[1]), depth + 1, deps);
     })
     .join("\n");
+}
+
+// Names and every third entry (0, 3, ..., 255) of the native colormaps.
+function colormaps(): string {
+  const src = readFileSync(COLORMAPS, "utf8");
+  const names = [...src.match(/kColormapNames\[\w+\] = \{([^}]*)\}/)![1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+  const rgb = [...src.slice(src.indexOf("kColormapTable")).matchAll(/\{(\d+),(\d+),(\d+)\}/g)].map((m) => m.slice(1).map(Number));
+  if (rgb.length !== 256 * names.length) throw new Error(`${COLORMAPS}: ${rgb.length} colors for ${names.length} colormaps`);
+  const nodes = Buffer.from(rgb.filter((_, i) => (i % 256) % 3 === 0).flat()).toString("base64");
+  return `export const names = ${JSON.stringify(names)};\nexport const nodes = "${nodes}";`;
 }
 
 function shaders(): Plugin {
   return {
     name: "rillfacet-shaders",
     enforce: "pre",
+    resolveId: (id) => (id === "virtual:colormaps" ? `\0${id}` : null),
     load(id) {
-      const [file, query = ""] = id.split("?");
+      if (id === "\0virtual:colormaps") {
+        this.addWatchFile(COLORMAPS);
+        return colormaps();
+      }
+      const file = id.split("?")[0];
       const glsl = file.endsWith(".glsl");
       if (!glsl && !file.endsWith(".wgsl")) return null;
-      const style = new URLSearchParams(query).get("style") ?? "studio";
       const deps: string[] = [];
-      let code = resolveIncludes(file, style, 0, deps);
+      let code = resolveIncludes(file, 0, deps);
       if (glsl) code = code.split("\n").map((l) => l.replace(/\/\/.*/, "").trim()).filter(Boolean).join("\n") + "\n";
       for (const d of deps) this.addWatchFile(d);
       return `export default ${JSON.stringify(code)};`;

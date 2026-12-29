@@ -1,21 +1,21 @@
-// Color of the meshes (src/shaders/surface.wgsl): fs_main, or with OIT
-// fs_transparent, with WIRE fs_wire. The style is STYLE_MATCAP, STYLE_PBR,
-// STYLE_TECHNICAL or none for Studio.
+// Color of the meshes (src/shaders/surface.wgsl, for MESH the native
+// mesh.wgsl): fs_main, or with OIT fs_transparent, with WIRE fs_wire. The
+// style is STYLE_MATCAP, STYLE_PBR, STYLE_TECHNICAL or none for Studio.
 #include "frame.glsl"
 #include "scene.glsl"
 #include "clip.glsl"
-#if defined(STYLE_MATCAP)
-#include "styles/matcap.glsl"
-#elif defined(STYLE_PBR)
-#include "styles/pbr.glsl"
-#elif defined(STYLE_TECHNICAL)
-#include "styles/technical.glsl"
-#else
-#include "styles/studio.glsl"
-#endif
+#include "style.glsl"
 
 in vec3 v_world;
+#ifdef MESH
+in vec3 v_normal;
+in float v_value;
+uniform uint color_mode;
+uniform vec2 scalar_range;
+uniform float cmap_row;
+#else
 flat in vec3 v_normal;
+#endif
 flat in vec3 v_color;
 flat in uvec4 v_ids;
 flat in uint v_face_flags;
@@ -27,6 +27,21 @@ layout(location = 1) out vec4 weight;  // r: sum of the weights
 #else
 out vec4 color;
 #endif
+
+vec3 base_albedo() {
+#ifdef MESH
+  if (color_mode != 0u) return value_color(v_value, scalar_range, cmap_row);
+#endif
+  return v_color;
+}
+
+vec3 surface_normal() {
+#ifdef MESH
+  return dot(v_normal, v_normal) < 1e-12 ? vec3(0.0, 0.0, 1.0) : normalize(v_normal);
+#else
+  return v_normal;
+#endif
+}
 
 // Coverage (0..1) of this triangle's edges at the pixel; edges flagged flat
 // are skipped. Each triangle draws the inner half of its edges.
@@ -49,10 +64,11 @@ vec3 wire_color(vec3 albedo) {
 // Lit surface color, selection tint and wire overlay.
 vec3 surface_color(vec3 bary_width) {
   Surface s;
-  s.n = gl_FrontFacing ? v_normal : -v_normal;  // two-sided lighting
+  vec3 n = surface_normal();
+  s.n = gl_FrontFacing ? n : -n;  // two-sided lighting
   s.p = v_world;
   s.v = view_dir(v_world);
-  s.albedo = v_color;
+  s.albedo = base_albedo();
   s.ao = sample_ao();
   s.shadow = sample_shadow(v_world, s.n);
   s.metallic = material.x;
@@ -68,7 +84,8 @@ void main() {
   vec3 bary_width = fwidth(v_bary);  // before any discard
 #if defined(WIRE)
   float cov = edge_coverage(bary_width, frame.wire.a);
-  vec3 fill = v_color;
+  vec3 albedo = base_albedo();
+  vec3 fill = albedo;
   float fill_a = frame.wire_mode.y;
   if ((v_face_flags & 1u) != 0u) {
     fill = (v_face_flags & 2u) != 0u ? frame.active_color.rgb : frame.select_color.rgb;
@@ -76,7 +93,7 @@ void main() {
   }
   float a = cov + fill_a * (1.0 - cov);
   if (a <= 0.001 || clipped(v_world)) discard;
-  color = vec4(wire_color(v_color) * cov + fill * fill_a * (1.0 - cov), a);
+  color = vec4(wire_color(albedo) * cov + fill * fill_a * (1.0 - cov), a);
 #elif defined(OIT)
   // Weighted blended OIT. One blend state serves both targets (WebGL2 has no
   // per-target blending): colors add up, alphas multiply as 1 - a.

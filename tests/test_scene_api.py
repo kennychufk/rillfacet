@@ -7,7 +7,8 @@ import numpy as np
 import pytest
 
 import rillfacet as viz
-from rillfacet.scene_api import Backend, NativeBackend, Scene, box_mesh, skin
+from rillfacet.scene_api import (Backend, NativeBackend, Quantity, Scene, box_mesh,
+                                 skin, tet_surface)
 
 
 def quat(axis, angle):
@@ -284,3 +285,112 @@ def test_native_and_recorder_ignore_render_only_objects(v):
     rm.set_materials(roughness=0.2)
     assert set(v.scene.names) == {"arm"}
     assert v.frame()
+
+
+def tet_grid(n=3):
+    """A cube of n^3 vertices as tetrahedra, six per cell."""
+    p = np.stack(np.meshgrid(*[np.linspace(0, 1, n)] * 3, indexing="ij"), -1)
+    k = np.arange(n**3).reshape(n, n, n)
+    c = np.stack([k[a:n - 1 + a, b:n - 1 + b, d:n - 1 + d].reshape(-1)
+                  for a in (0, 1) for b in (0, 1) for d in (0, 1)], 1)
+    tets = c[:, [[0, 1, 3, 7], [0, 3, 2, 7], [0, 2, 6, 7],
+                 [0, 6, 4, 7], [0, 4, 5, 7], [0, 5, 1, 7]]]
+    return p.reshape(-1, 3).astype(np.float32), tets.reshape(-1, 4)
+
+
+def test_tet_surface_is_closed_and_faces_outward():
+    x, tets = tet_grid()
+    tris, cells = tet_surface(x, tets)
+    # Every edge once in each direction.
+    e = np.concatenate([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]])
+    edges = {tuple(k) for k in e}
+    assert edges == {tuple(k) for k in e[:, ::-1]} and len(e) == len(edges)
+    assert len(tris) == 6 * 4 * 2 and len(cells) == len(tris)
+    a, b, c = (x[tris[:, k]] for k in range(3))
+    n = np.cross(b - a, c - a)                       # outward: away from the middle
+    assert (np.einsum("ij,ij->i", n, (a + b + c) / 3 - 0.5) > 0).all()
+    assert all(set(t) <= set(tets[k]) for t, k in zip(tris, cells))
+
+
+def test_native_deformable_mesh(v):
+    s = Scene(NativeBackend(v))
+    x = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0]], np.float32)
+    m = s.deformable_mesh("cloth", x, [[0, 1, 2], [1, 3, 2]], instances=2,
+                          offsets=[[0, 0, 0], [5, 0, 0]],
+                          quantity=Quantity("speed", unit="m/s", colormap="magma"))
+    n = v.scene.get("cloth")
+    assert (n.num_vertices, n.num_faces, n.num_segments) == (8, 4, 2)
+    assert n.smooth_shading and n.color_source == viz.ColorSource.Uniform
+    np.testing.assert_allclose(n.bounds(), [[0, 0, 0], [6, 1, 0]])
+    m.set_vertices(np.stack([x, x + [0, 0, 2]]), np.arange(8))
+    np.testing.assert_allclose(n.bounds(), [[0, 0, 0], [6, 1, 2]])
+    assert n.color_source == viz.ColorSource.Quantity
+    assert (n.color_quantity, n.colormap) == ("speed (m/s)", "magma")
+    n.colormap = "gray"                              # the user's choice stays
+    n.color_source = viz.ColorSource.Uniform
+    m.set_values(np.zeros(8))
+    assert n.colormap == "gray" and n.color_source == viz.ColorSource.Uniform
+
+
+def test_native_points_color_source(v):
+    s = Scene(NativeBackend(v))
+    x = np.zeros((3, 3), np.float32)
+    plain, q = s.points("plain", x, (1, 0, 0), 0.1), s.points("q", x, (1, 0, 0), 0.1, "charge")
+    n = v.scene.get("plain")                         # colored natively by the user
+    n.add_scalar("mine", viz.ElementKind.Vertex, [0, 1, 2])
+    n.color_quantity, n.color_source = "mine", viz.ColorSource.Quantity
+    plain.set_points(x + 1)
+    assert n.color_source == viz.ColorSource.Quantity
+    n = v.scene.get("q")
+    for values, source in ((None, "Uniform"), ([1, 2, 3], "Quantity"), (None, "Uniform"),
+                           ([1, 2, 3], "Quantity")):
+        q.set_points(x, values=values)
+        assert n.color_source == getattr(viz.ColorSource, source)
+
+
+def test_native_curves_and_points_with_quantities(v):
+    s = Scene(NativeBackend(v))
+    x = np.array([[0, 0, 0], [1, 0, 0], [2, 0, 0]], np.float32)
+    c = s.curves("rope", x, radius=0.1, instances=2,
+                 offsets=[[0, 0, 0], [0, 3, 0]], quantity=Quantity("load", "edge"))
+    assert c.edges.tolist() == [[0, 1], [1, 2]]
+    n = v.scene.get("rope")
+    assert (n.num_nodes, n.num_edges) == (6, 4)
+    c.set_vertices(np.stack([x, x]), np.arange(4))
+    assert n.color_quantity == "load"
+    np.testing.assert_allclose(n.bounds(), [[-.1, -.1, -.1], [2.1, 3.1, .1]], atol=1e-6)
+    p = s.points("p", x, (1, 0, 0), 0.05, quantity="charge")
+    p.set_points(x[:2], values=[1, 2])
+    assert v.scene.get("p").color_quantity == "charge"
+    for _ in range(2):
+        v.frame()
+
+
+def test_soft_body_keeps_its_surface():
+    x, tets = tet_grid(4)                            # 64 vertices, 8 inside
+    b = Scene().soft_body("b", x, tets, instances=2, quantity=Quantity("J", "cell"))
+    assert (b.num_vertices, b.kind, b.smooth) == (56, "mesh", False)
+    np.testing.assert_array_equal(np.unique(b.triangles), np.arange(56))
+    y = np.stack([x, 2 * x])
+    b.set_vertices(y, np.arange(2 * len(tets)).reshape(2, -1))
+    tris, cells = tet_surface(x, tets)
+    np.testing.assert_array_equal(b.vertices[1][b.triangles], 2 * x[tris])
+    np.testing.assert_array_equal(b.values[0], cells)
+    attrs, arrays = b.state()
+    assert attrs["quantity"]["on"] == "face"         # for viewers without cells
+    assert arrays["values"].shape == (2, len(tris))
+
+
+def test_deforming_objects_check_their_input():
+    s, x = Scene(), np.zeros((3, 3))
+    with pytest.raises(ValueError, match="out of range"):
+        s.deformable_mesh("m", x, [[0, 1, 3]])
+    with pytest.raises(ValueError, match="not one of"):
+        s.curves("c", x, quantity=Quantity("q", "face"))
+    with pytest.raises(ValueError, match="no colormap"):
+        Quantity("q", colormap="rainbow")
+    m = s.deformable_mesh("m", x, [[0, 1, 2]])
+    with pytest.raises(ValueError, match="expected"):
+        m.set_vertices(np.zeros((4, 3)))
+    with pytest.raises(ValueError, match="need a quantity"):
+        m.set_vertices(x, [1, 2, 3])

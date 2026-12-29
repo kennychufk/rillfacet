@@ -66,7 +66,7 @@ export function applyStyleDefaults(s: DisplaySettings, style: StyleName) {
 const SUN_DIR: Vec3 = [0.25, -0.35, 1.0];
 export const GROUND = 0;
 
-const srgbToLinear = (c: number) =>
+export const srgbToLinear = (c: number) =>
   c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
 const lin = (r: number, g: number, b: number, a = 1) => [srgbToLinear(r), srgbToLinear(g), srgbToLinear(b), a];
 

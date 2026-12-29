@@ -152,6 +152,34 @@ def test_cuda_poses_are_streamed(server):
         assert f["objects"]["bodies"]["poses"][1, 0, 2] == 42
 
 
+def test_deforming_objects_are_streamed(server):
+    torch = pytest.importorskip("torch")
+    cuda = torch.cuda.is_available()
+    stream = server.stream("soft")
+    backend = StreamBackend(stream)
+    sc = Scene(backend)
+    x = torch.arange(24.0).reshape(2, 4, 3)
+    m = sc.deformable_mesh("cloth", x, [[0, 1, 2], [1, 3, 2]], quantity="speed")
+    p = sc.points("p", x[0], (1, 0, 0), 0.1, quantity="q")
+    with connect(f"ws://127.0.0.1:{server.port}/ws") as ws:
+        recv(ws)
+        ws.send(json.dumps(dict(type="subscribe", stream="soft", rate=1000)))
+        while not backend.wanted():
+            time.sleep(0.01)
+        y = (x + 1).cuda() if cuda else x + 1
+        m.set_vertices(y, y[..., 0])
+        p.set_points(x[0], radii=[1, 2, 3, 4], values=[5, 6, 7, 8])
+        backend.commit(sc, time=0)
+        obj = {o["name"]: o for o in recv(ws)["objects"]}
+        assert obj["cloth"]["kind"] == "mesh"
+        assert obj["cloth"]["attrs"]["quantity"]["name"] == "speed"
+        f = recv(ws)["objects"]
+        np.testing.assert_array_equal(f["cloth"]["vertices"], x + 1)
+        np.testing.assert_array_equal(f["cloth"]["values"], (x + 1)[..., 0])
+        assert f["p"]["radii"].tolist() == [1, 2, 3, 4]
+        assert f["p"]["values"].tolist() == [5, 6, 7, 8]
+
+
 def test_recolors_and_display_are_streamed(server):
     stream = server.stream("overlay")
     backend = StreamBackend(stream)

@@ -9,7 +9,8 @@ import numpy as np
 import pytest
 
 from rillfacet.scene_api import Scene, box_mesh
-from rillfacet.web.record import (Recorder, decode_poses, encode_poses,
+from rillfacet.web.record import (Recorder, decode_poses, decode_samples,
+                                 encode_poses, encode_samples,
                                  pose_codec_error, read_index, read_record,
                                  RecordWriter, write_record)
 
@@ -232,3 +233,80 @@ def test_images_shape_is_checked_and_scene_rebuilds(tmp_path):
     assert np.abs(cams.images.astype(int) - x[1]).max() <= 4
     with pytest.raises(ValueError):
         cams.set_images(np.zeros((1, 4, 48, 64, 3), np.uint8))
+
+
+@pytest.mark.parametrize("bits", [16, 12])
+def test_sample_codec_roundtrip(bits, monkeypatch):
+    from rillfacet.web import record
+    monkeypatch.setattr(record, "_SAMPLES", 20)
+    rng = np.random.default_rng(0)
+    v = np.cumsum(rng.normal(size=(50, 2, 30, 3)), axis=0).astype(np.float32)
+    v[..., 2] *= 1e-3                                # one span for all axes
+    e = encode_samples(v, bits)
+    assert e["starts"].tolist() == [0, 20, 40] and len(e["offsets"]) == 4
+    err = np.abs(decode_samples(e) - v).max()
+    assert err < 0.51 * e["span"] / (2**bits - 1) + 1e-4 * e["span"] / 65535 + 1e-5
+    # Constant, single and no samples.
+    for x in (np.ones((3, 1, 4, 1)), v[:1], v[:0]):
+        y = decode_samples(encode_samples(x))
+        assert y.shape == x.shape
+        np.testing.assert_allclose(y, x, atol=1e-3)
+
+
+def test_deforming_objects_are_recorded(tmp_path):
+    from rillfacet.scene_api import Quantity
+    s, r = Scene(), Recorder()
+    x = np.random.default_rng(1).uniform(size=(5, 3)).astype(np.float32)
+    m = s.deformable_mesh("m", x, [[0, 1, 2], [2, 3, 4]],
+                          quantity=Quantity("a", "face"))
+    c = s.curves("c", x, quantity="s")
+    p = s.points("p", x, (1, 0, 0), 0.1, quantity="q")
+    s.add_backend(r)
+    r.start(s)
+    for k in range(1, 4):
+        r.tick(10 * k)
+        m.set_vertices(x + k, [k, 2 * k])
+        c.set_vertices(x - k, x[:, 0] * k)
+        p.set_points(x * k, radii=x[:, 1], values=x[:, 2] + k)
+    rec = r.finish()
+    objs = {o["name"]: o for o in rec.snapshot["objects"]}
+    assert "vertices" not in objs["m"]["arrays"]     # they are the first sample
+    write_record(tmp_path, "a", rec, meta={}, summary={})
+    _, back, _ = read_record(tmp_path / "a")
+    t, v = back.tracks[("m", "vertices")]
+    assert t.tolist() == [0, 10, 20, 30] and v.shape == (4, 1, 5, 3)
+    np.testing.assert_allclose(v[3, 0], x + 3, atol=1e-4)
+    t, v = back.tracks[("m", "values")]
+    np.testing.assert_allclose(v[:, 0], [[1, 2], [2, 4], [3, 6]], atol=1e-3)
+    np.testing.assert_allclose(back.tracks[("p", "radii")][1][-1], x[:, 1])
+    np.testing.assert_allclose(back.tracks[("p", "values")][1][-1], x[:, 2] + 3)
+    # A scene rebuilt from the record.
+    from rillfacet.web.replay import build_scene, set_state
+    s2 = Scene()
+    build_scene(s2, back.snapshot)
+    set_state(s2, back, 20)
+    objs = s2.objects
+    np.testing.assert_allclose(objs["c"].vertices[0], x - 2, atol=1e-4)
+    np.testing.assert_allclose(objs["m"].values[0], [2, 4], atol=1e-3)
+    assert objs["c"].quantity.name == "s"
+
+
+def test_recorder_copies_cuda_vertices():
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("no CUDA")
+    s, r = Scene(), Recorder()
+    x = torch.rand(2, 5, 3, device="cuda")
+    m = s.deformable_mesh("m", x, [[0, 1, 2]], quantity="q")
+    s.add_backend(r)
+    r.start(s)
+    want = [x.cpu().numpy()]
+    for k in range(1, 4):
+        r.tick(k)
+        x += 1
+        m.set_vertices(x, x[..., 0])
+        want.append(x.cpu().numpy())
+    rec = r.finish()
+    np.testing.assert_array_equal(rec.tracks[("m", "vertices")][1], want)
+    np.testing.assert_array_equal(rec.tracks[("m", "values")][1],
+                                  np.stack(want)[1:, ..., 0])

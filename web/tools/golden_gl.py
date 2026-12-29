@@ -72,14 +72,14 @@ def embed_page(directory, client, record, tick_seconds):
 
 
 def embed_expr(seconds, theme):
-    # The label font is the last thing to arrive; the bar is not part of the picture.
+    # The label font is the last thing to arrive; bar and legend are not part of the picture.
     return f"""(async () => {{
       const e = document.querySelector("rillfacet-clip");
       if (e.shadowRoot.querySelector(".failed")) return "failed: " + e.textContent;
       if (!e.renderer.text) throw new Error("not ready");
       e.setAttribute("theme", {json.dumps(theme)});
       e.currentTime = {seconds};
-      e.shadowRoot.querySelector(".bar").style.display = "none";
+      for (const q of [".bar", ".legend"]) e.shadowRoot.querySelector(q).style.display = "none";
       for (let k = 0; k < 3; k++) await new Promise((r) => requestAnimationFrame(r));
       return "ok";
     }})()"""

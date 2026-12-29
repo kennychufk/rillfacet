@@ -3,6 +3,7 @@
 uniform sampler2DShadow shadow_map;
 uniform sampler2D ao_tex;
 uniform sampler2D matcap_tex;  // MatCap style
+uniform sampler2D colormaps;   // 256 x N, one colormap per row
 uniform sampler2D env_tex;     // equirect; mip k = blurrier (rougher)
 
 struct Surface {
@@ -15,6 +16,13 @@ struct Surface {
   float metallic;
   float roughness;
 };
+
+// A value's color through colormap `row` over `range` (colormap() in scene.wgsl).
+vec3 value_color(float value, vec2 range, float row) {
+  float t = (value - range.x) / max(range.y - range.x, 1e-20);
+  vec2 uv = vec2((clamp(t, 0.0, 1.0) * 255.0 + 0.5) / 256.0, (row + 0.5) / float(textureSize(colormaps, 0).y));
+  return textureLod(colormaps, uv, 0.0).rgb;
+}
 
 float sample_ao() {
   return mix(1.0, texelFetch(ao_tex, ivec2(gl_FragCoord.xy), 0).r, frame.style.x);

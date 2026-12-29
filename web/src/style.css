@@ -137,6 +137,8 @@ body.bare #cameras, body.bare #panel, body.bare #display, body.bare #bar, body.b
   color: rgba(230, 230, 230, 0.92); text-shadow: 1px 1px 0 rgba(0, 0, 0, 0.63); line-height: 1.6; }
 #hud .muted { color: rgba(180, 180, 180, 0.86); }
 #hud .hint { color: rgb(255, 196, 64); }
+#legend { position: fixed; left: 50%; bottom: calc(var(--bar-h, 0px) + 12px); transform: translateX(-50%);
+  width: min(260px, calc(100vw - 24px)); }
 #scalebar { position: fixed; left: 20px; bottom: calc(var(--bar-h, 0px) + 22px); height: 10px; pointer-events: none;
   color: rgba(230, 230, 230, 0.92); border-left: 2px solid; border-right: 2px solid;
   background: linear-gradient(to bottom, transparent 4px, currentColor 4px, currentColor 6px, transparent 6px);
@@ -188,4 +190,4 @@ body.bare #cameras, body.bare #panel, body.bare #display, body.bare #bar, body.b
 .d-radios { display: flex; align-items: center; gap: 10px; padding: 2px 0; }
 .d-radios span { width: 7.5em; }
 .d-radios input { accent-color: var(--accent); }
-body.bare #hud, body.bare #scalebar, body.bare #gizmo, body.bare #selbox { display: none !important; }
+body.bare #hud, body.bare #legend, body.bare #scalebar, body.bare #gizmo, body.bare #selbox { display: none !important; }

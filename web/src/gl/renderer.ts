@@ -7,18 +7,22 @@
 //      (+ ground)                        6. composite: background, tone map,
 //   3. SSAO + blur                          outlines, sRGB -> canvas
 //   4. main color pass (MSAA, HDR):      7. overlay lines, text
-//      opaque meshes, then the grid; or
-//      the grid, then wires
+//      opaque meshes, points and curves,
+//      then the grid; or the grid, then
+//      wires
 //
 // The scene's CPU side is shared (../scene.ts), as are the frame constants
 // (../frame.ts) and the text layout (../text.ts); shaders/*.glsl are ports of
 // the WGSL. WebGL2 has no storage buffers: rigid bodies are a static vertex
-// buffer of body-local corners with poses and flags in textures, boxes are
+// buffer of body-local corners with poses and flags in textures, deformable
+// meshes are pulled from textures, boxes, points and the edges of curves are
 // instances. Compare the two with tools/golden_gl.py.
 import geometryVert from "./shaders/geometry.vert.glsl";
 import surfaceFrag from "./shaders/surface.frag.glsl";
 import prepassFrag from "./shaders/prepass.frag.glsl";
 import shadowFrag from "./shaders/shadow.frag.glsl";
+import itemsVert from "./shaders/items.vert.glsl";
+import itemsFrag from "./shaders/items.frag.glsl";
 import fullscreenVert from "./shaders/fullscreen.vert.glsl";
 import gridFrag from "./shaders/grid.frag.glsl";
 import ssaoFrag from "./shaders/ssao.frag.glsl";
@@ -27,9 +31,13 @@ import linesVert from "./shaders/lines.vert.glsl";
 import linesFrag from "./shaders/lines.frag.glsl";
 import textVert from "./shaders/text.vert.glsl";
 import textFrag from "./shaders/text.frag.glsl";
-import { F, fillFrame } from "../frame";
-import { BOX_CORNERS, BOX_TRIS, type RigidGeo } from "../geometry";
-import { type BoxObject, type RigidObject, SceneRenderer } from "../scene";
+import { colormapTexture } from "../colormaps";
+import { F, fillFrame, srgbToLinear } from "../frame";
+import { BOX_CORNERS, BOX_TRIS, type RigidGeo, type SurfaceGeo } from "../geometry";
+import {
+  type BoxObject, type CurvesObject, type DrawnObject, isItems, type Items, type MeshObject, type PointsObject, type RigidObject,
+  SceneRenderer, type Surface,
+} from "../scene";
 import { type IdPixel } from "../selection";
 import { type FontInfo, GLYPH_FLOATS, TextLayout } from "../text";
 import {
@@ -43,11 +51,13 @@ const DATA_WIDTH = 1024; // texels per row of the pose and segment textures (geo
 const FACE_WIDTH = 2048; // and of the face flags
 const BOX_WORDS = 7; // per box: lo, hi, packed color
 const LINE_FLOATS = 16;
+const POINT_FLOATS = 5; // center, radius, value
+const EDGE_FLOATS = 8; // two nodes, a value at each
 
 type Pass = "Main" | "Transparent" | "Wire" | "Pre" | "Shadow";
 type Textures = Record<string, WebGLTexture>;
 
-// Programs by name; the color passes of a mesh also by style, "rigidMain:pbr".
+// Programs by name; the color passes of geometry also by style, "rigidMain:pbr".
 const SCREEN: Record<string, ProgramSource> = {
   gridMain: { vert: fullscreenVert, frag: gridFrag },
   gridPre: { vert: fullscreenVert, frag: gridFrag, defines: ["PREPASS"] },
@@ -65,23 +75,29 @@ const MESH: Record<Pass, [string, string[]]> = {
 const CORE = ["rigidMain", "rigidPre", "rigidShadow", "boxesMain", "boxesPre", "boxesShadow",
   "gridMain", "gridPre", "ssao", "blur", "composite", "text"];
 const EXTRA = ["rigidTransparent", "boxesTransparent", "compositeOit", "rigidWire", "boxesWire", "lines"];
+// Of the kinds only some scenes have, compiled when one appears.
+const KIND = { mesh: ["meshMain", "meshPre", "meshShadow"], points: ["pointsMain", "pointsPre"], curves: ["curvesMain", "curvesPre"] };
 
 function programSource(key: string): ProgramSource {
   if (SCREEN[key]) return SCREEN[key];
-  const [, shape, pass, style] = key.match(/^(rigid|boxes)([A-Z]\w+)(?::(\w+))?$/)!;
+  const [, shape, pass, style] = key.match(/^([a-z]+)([A-Z]\w+)(?::(\w+))?$/)!;
+  const look = style ? [`STYLE_${style.toUpperCase()}`] : [];
+  if (shape === "points" || shape === "curves")
+    return { vert: itemsVert, frag: itemsFrag, defines: [shape.toUpperCase(), ...(pass === "Pre" ? ["PREPASS"] : []), ...look] };
   const [frag, defines] = MESH[pass as Pass];
-  return {
-    vert: geometryVert, frag,
-    defines: [...defines, ...(shape === "rigid" ? ["RIGID"] : []), ...(style ? [`STYLE_${style.toUpperCase()}`] : [])],
-  };
+  return { vert: geometryVert, frag, defines: [...defines, shape.toUpperCase(), ...look] };
 }
 
 interface Mesh { vao: WebGLVertexArrayObject; buffers: WebGLBuffer[]; faces: WebGLTexture | null; faceRows: number }
 interface RigidGpu extends Mesh { poses: WebGLTexture; segments: WebGLTexture; rows: number }
 interface BoxesGpu extends Mesh { flags: number } // of the one segment
-type Geometry = RigidObject<RigidGpu> | BoxObject<BoxesGpu>;
+interface SurfaceGpu extends Mesh { tex: Textures; data: Float32Array } // data: the positions texture
+interface ItemsGpu { vao: WebGLVertexArrayObject; items: WebGLBuffer }
+interface Gpu { rigid: RigidGpu; boxes: BoxesGpu; mesh: SurfaceGpu; points: ItemsGpu; curves: ItemsGpu }
 
-export class GLRenderer extends SceneRenderer<RigidGpu, BoxesGpu> {
+const rowsOf = (texels: number) => Math.max(1, Math.ceil(texels / DATA_WIDTH));
+
+export class GLRenderer extends SceneRenderer<Gpu> {
   readonly backend = "WebGL2";
   // Set to draw the MatCap and Environment PBR styles (else: Studio).
   looks: Looks | null = null;
@@ -96,6 +112,7 @@ export class GLRenderer extends SceneRenderer<RigidGpu, BoxesGpu> {
   private fb: Record<string, WebGLFramebuffer> = {};
   private oit = false; // the targets of see-through meshes exist
   private boxTemplate: WebGLBuffer;
+  private colormaps: WebGLTexture;
   private lines: { vao: WebGLVertexArrayObject; items: WebGLBuffer };
   private text: { atlas: WebGLTexture; vao: WebGLVertexArrayObject; items: WebGLBuffer } | null = null;
 
@@ -120,6 +137,9 @@ export class GLRenderer extends SceneRenderer<RigidGpu, BoxesGpu> {
     gl.disable(gl.CULL_FACE);
     gl.disable(gl.DITHER);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    const maps = colormapTexture();
+    this.colormaps = texture(gl, gl.SRGB8_ALPHA8, maps.width, maps.height, gl.LINEAR);
+    this.upload(this.colormaps, maps.data, maps.width, 4, gl.RGBA, gl.UNSIGNED_BYTE);
   }
 
   static async create(canvas: HTMLCanvasElement): Promise<GLRenderer> {
@@ -169,13 +189,17 @@ export class GLRenderer extends SceneRenderer<RigidGpu, BoxesGpu> {
     return b;
   }
 
-  // An instanced overlay: `floats` per item, as vec4 attributes.
-  private instances(floats: number) {
+  // Instances of `floats` each, as attributes of these sizes (default: vec4s).
+  private instances(floats: number, sizes: number[] = Array(floats / 4).fill(4)): ItemsGpu {
     const { gl } = this.ctx;
     const vao = gl.createVertexArray()!, items = gl.createBuffer()!;
     gl.bindVertexArray(vao);
     gl.bindBuffer(gl.ARRAY_BUFFER, items);
-    for (let i = 0; i < floats / 4; i++) this.attribute(i, 4, floats * 4, i * 16, 1);
+    let at = 0;
+    sizes.forEach((n, i) => {
+      this.attribute(i, n, floats * 4, at, 1);
+      at += 4 * n;
+    });
     return { vao, items };
   }
 
@@ -264,13 +288,72 @@ export class GLRenderer extends SceneRenderer<RigidGpu, BoxesGpu> {
     gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
   }
 
-  protected uploadSegments(o: Geometry, segments: Uint32Array) {
+  protected newMesh(geo: SurfaceGeo): SurfaceGpu {
+    this.warm(KIND.mesh);
     const { gl } = this.ctx;
-    if (o.kind === "rigid") this.upload(o.gpu.segments, segments, DATA_WIDTH, 2, gl.RG_INTEGER, gl.UNSIGNED_INT);
-    else o.gpu.flags = segments[1];
+    const make = (format: number, texels: number) => texture(gl, format, DATA_WIDTH, rowsOf(texels));
+    const tex: Textures = {
+      positions: make(gl.RGBA32F, geo.numVertices), triangles: make(gl.RGB32UI, geo.T), segments: make(gl.RG32UI, geo.instances),
+    };
+    if (geo.smooth) tex.normals = make(gl.RGB32F, geo.numVertices);
+    if (geo.values?.info.on === "face") tex.face_values = make(gl.R32F, geo.numFaces);
+    this.upload(tex.triangles, geo.tris, DATA_WIDTH, 3, gl.RGB_INTEGER, gl.UNSIGNED_INT);
+    // No attributes: the shader pulls everything by vertex index.
+    return { vao: this.emptyVao, buffers: [], faces: null, faceRows: 0, tex, data: new Float32Array(4 * geo.numVertices) };
   }
 
-  protected uploadFaces(o: Geometry, faces: Uint32Array) {
+  protected uploadMesh(o: MeshObject<SurfaceGpu>, vertices: boolean, values: boolean) {
+    const { gl } = this.ctx, { tex, data } = o.gpu, p = o.geo.pos, v = o.geo.values;
+    const perVertex = v?.info.on === "vertex" ? v.data : null;
+    if (vertices || (values && perVertex)) {
+      for (let i = 0; i < o.geo.numVertices; i++) {
+        data[4 * i] = p[3 * i];
+        data[4 * i + 1] = p[3 * i + 1];
+        data[4 * i + 2] = p[3 * i + 2];
+        data[4 * i + 3] = perVertex ? perVertex[i] : 0;
+      }
+      this.upload(tex.positions, data, DATA_WIDTH, 4, gl.RGBA, gl.FLOAT);
+    }
+    if (vertices && tex.normals) this.upload(tex.normals, o.geo.normals(), DATA_WIDTH, 3, gl.RGB, gl.FLOAT);
+    if (values && tex.face_values) this.upload(tex.face_values, v!.data!, DATA_WIDTH, 1, gl.RED, gl.FLOAT);
+  }
+
+  protected newPoints(): ItemsGpu {
+    this.warm(KIND.points);
+    return this.instances(POINT_FLOATS, [4, 1]);
+  }
+
+  protected newCurves(): ItemsGpu {
+    this.warm(KIND.curves);
+    return this.instances(EDGE_FLOATS, [3, 3, 2]);
+  }
+
+  protected uploadItems(o: PointsObject<ItemsGpu> | CurvesObject<ItemsGpu>) {
+    const { gl } = this.ctx, values = o.geo.values?.data;
+    let data: Float32Array;
+    if (o.kind === "points") {
+      const g = o.geo;
+      data = new Float32Array(POINT_FLOATS * g.count);
+      for (let i = 0; i < g.count; i++) data.set([...g.point(i), g.hidden[i] ? 1e-30 : g.radius(i), values?.[i] ?? 0], POINT_FLOATS * i);
+    } else {
+      const g = o.geo, [first, n] = g.shown(), onNodes = g.values?.info.on === "vertex";
+      data = new Float32Array(EDGE_FLOATS * n);
+      for (let i = 0; i < n; i++) {
+        const e = first + i, [a, b] = g.edge(e);
+        data.set([...g.node(a), ...g.node(b), values?.[onNodes ? a : e] ?? 0, values?.[onNodes ? b : e] ?? 0], EDGE_FLOATS * i);
+      }
+    }
+    gl.bindBuffer(gl.ARRAY_BUFFER, o.gpu.items);
+    gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
+  }
+
+  protected uploadSegments(o: Surface<Gpu>, segments: Uint32Array) {
+    const { gl } = this.ctx;
+    if (o.kind === "boxes") o.gpu.flags = segments[1];
+    else this.upload(o.kind === "mesh" ? o.gpu.tex.segments : o.gpu.segments, segments, DATA_WIDTH, 2, gl.RG_INTEGER, gl.UNSIGNED_INT);
+  }
+
+  protected uploadFaces(o: Surface<Gpu>, faces: Uint32Array) {
     const { gl } = this.ctx, g = o.gpu;
     const rows = Math.max(1, Math.ceil(faces.length / FACE_WIDTH));
     if (rows > g.faceRows) {
@@ -290,12 +373,13 @@ export class GLRenderer extends SceneRenderer<RigidGpu, BoxesGpu> {
     if (rest) gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, rows, rest, 1, format, type, data, rows * width * channels);
   }
 
-  protected free(o: Geometry) {
+  protected free(o: DrawnObject<Gpu>) {
     const { gl } = this.ctx, g = o.gpu;
-    gl.deleteVertexArray(g.vao);
+    if (g.vao !== this.emptyVao) gl.deleteVertexArray(g.vao);
+    if ("items" in g) return gl.deleteBuffer(g.items);
     for (const b of g.buffers) gl.deleteBuffer(b);
     gl.deleteTexture(g.faces);
-    if ("poses" in g) for (const t of [g.poses, g.segments]) gl.deleteTexture(t);
+    for (const t of "tex" in g ? Object.values(g.tex) : "poses" in g ? [g.poses, g.segments] : []) gl.deleteTexture(t);
   }
 
   // -- drawing ------------------------------------------------------------
@@ -371,11 +455,12 @@ export class GLRenderer extends SceneRenderer<RigidGpu, BoxesGpu> {
     const all = pass === "Wire" || (pass === "Pre" && this.wireMode);
     const cut = this.settings.slice.enabled;
     for (const o of this.objects.values()) {
-      if (o.kind === "labels" || !this.shown(o.name) || !o.geo.numFaces) continue;
-      if (!all && this.transparent(o.name) !== (pass === "Transparent")) continue;
+      if (o.kind === "labels" || isItems(o) || !this.shown(o.name) || !o.geo.numFaces) continue;
+      if (!all && this.transparent(o) !== (pass === "Transparent")) continue;
+      if (o.kind === "mesh" && !o.geo.ready) continue;
       const d = this.displayOf(o.name);
-      const { uniforms: u } = this.use(`${o.kind}${pass}${style}`, o.kind === "rigid"
-        ? { ...lit, faces: o.gpu.faces!, poses: o.gpu.poses, segments: o.gpu.segments } : { ...lit, faces: o.gpu.faces! });
+      const { uniforms: u } = this.use(`${o.kind}${pass}${style}`, { ...lit, faces: o.gpu.faces!, ...(o.kind === "mesh" ? o.gpu.tex
+        : o.kind === "rigid" ? { poses: o.gpu.poses, segments: o.gpu.segments } : {}) });
       // Absent in passes that do not use them: setting null does nothing.
       gl.uniform1ui(u.object_id ?? null, o.id);
       gl.uniform1i(u.sliced ?? null, cut && d.sliced ? 1 : 0);
@@ -384,6 +469,11 @@ export class GLRenderer extends SceneRenderer<RigidGpu, BoxesGpu> {
       if (o.kind === "rigid") {
         gl.uniform2ui(u.counts, o.geo.B, o.geo.T);
         gl.drawArraysInstanced(gl.TRIANGLES, 0, 3 * o.geo.T, o.geo.instances);
+      } else if (o.kind === "mesh") {
+        gl.uniform2ui(u.counts, o.geo.V, o.geo.T);
+        gl.uniform1i(u.smooth_normals ?? null, o.geo.smooth ? 1 : 0);
+        this.setColoring(u, o);
+        gl.drawArraysInstanced(gl.TRIANGLES, 0, 3 * o.geo.T, o.geo.instances);
       } else {
         gl.uniform1ui(u.box_flags, o.gpu.flags);
         gl.drawArraysInstanced(gl.TRIANGLES, 0, 36, o.geo.boxes);
@@ -391,10 +481,39 @@ export class GLRenderer extends SceneRenderer<RigidGpu, BoxesGpu> {
     }
   }
 
+  private setColoring(u: Program["uniforms"], o: MeshObject | Items<Gpu>) {
+    const { gl } = this.ctx, c = this.coloring(o), [r, g, b] = o.color.map(srgbToLinear);
+    gl.uniform1ui(u.color_mode ?? null, c.mode);
+    gl.uniform3f(u.base_color ?? null, r, g, b);
+    gl.uniform2f(u.scalar_range ?? null, ...c.range);
+    gl.uniform1f(u.cmap_row ?? null, c.row);
+  }
+
+  // Points and curves (renderer.cpp draw_items).
+  private drawItems(pass: "Main" | "Pre", lit: Textures = {}, style = "") {
+    const { gl } = this.ctx;
+    for (const o of this.objects.values()) {
+      if (o.kind === "labels" || !isItems(o) || !this.shown(o.name)) continue;
+      const [first, n] = o.kind === "points" ? [0, o.geo.count] : o.geo.shown();
+      if (!n) continue;
+      const d = this.displayOf(o.name);
+      const { uniforms: u } = this.use(`${o.kind}${pass}${style}`, lit);
+      gl.uniform1ui(u.object_id ?? null, o.id);
+      gl.uniform1ui(u.first ?? null, first);
+      gl.uniform1i(u.sliced ?? null, this.settings.slice.enabled && d.sliced ? 1 : 0);
+      gl.uniform1i(u.selected ?? null, this.wholeSelected(o) ? 1 : 0);
+      gl.uniform4f(u.material ?? null, d.metallic, d.roughness, 1, 0);
+      if (o.kind === "curves") gl.uniform1f(u.radius ?? null, o.geo.radius);
+      this.setColoring(u, o);
+      gl.bindVertexArray(o.gpu.vao);
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, o.kind === "points" ? 6 : 36, n);
+    }
+  }
+
   private target(fb: WebGLFramebuffer | null, [w, h] = this.size) {
     const { gl } = this.ctx;
     // Nothing sampled may stay bound while it is drawn to.
-    for (let i = 0; i < 8; i++) {
+    for (let i = 0; i < 16; i++) {
       gl.activeTexture(gl.TEXTURE0 + i);
       gl.bindTexture(gl.TEXTURE_2D, null);
     }
@@ -416,7 +535,7 @@ export class GLRenderer extends SceneRenderer<RigidGpu, BoxesGpu> {
   render() {
     const { gl } = this.ctx;
     const S = this.settings, wire = this.wireMode;
-    const seeThrough = !wire && [...this.objects.values()].some((o) => o.kind !== "labels" && this.shown(o.name) && this.transparent(o.name));
+    const seeThrough = !wire && [...this.objects.values()].some((o) => o.kind !== "labels" && this.shown(o.name) && this.transparent(o));
     this.ensureTargets(seeThrough);
     this.syncFlags();
     const T = this.tex;
@@ -425,7 +544,7 @@ export class GLRenderer extends SceneRenderer<RigidGpu, BoxesGpu> {
     const look = this.looks || S.style === "technical" ? S.style : "studio";
     const style = look === "studio" ? "" : `:${look}`;
     const env = look === "pbr" ? this.looks!.environment(S.environment) : null;
-    const lit: Textures = { shadow_map: this.shadow.tex, ao_tex: T.ao };
+    const lit: Textures = { shadow_map: this.shadow.tex, ao_tex: T.ao, colormaps: this.colormaps };
     if (look === "matcap") lit.matcap_tex = this.looks!.matcap(S.matcap);
     if (env) lit.env_tex = env.tex;
     fillFrame(this.frame, { camera: this.camera, settings: look === S.style ? S : { ...S, style: look }, size: this.size, bounds: this.bounds(), env });
@@ -452,6 +571,7 @@ export class GLRenderer extends SceneRenderer<RigidGpu, BoxesGpu> {
     gl.stencilFunc(gl.ALWAYS, 1, 0xff);
     gl.stencilOp(gl.KEEP, gl.REPLACE, gl.REPLACE);
     this.drawGeometry("Pre");
+    this.drawItems("Pre");
     if (ground) {
       gl.stencilFunc(gl.NOTEQUAL, 1, 0xff);
       gl.stencilOp(gl.KEEP, gl.KEEP, gl.KEEP);
@@ -469,18 +589,27 @@ export class GLRenderer extends SceneRenderer<RigidGpu, BoxesGpu> {
       this.target(this.fb.ao);
       gl.clearBufferfv(gl.COLOR, 0, [1, 1, 1, 1]);
     }
-    // 4. Main color pass: opaque meshes, then the grid over the ground; in
-    //    wireframe shading (X-ray) the grid first, then wires over everything.
+    // 4. Main color pass: opaque meshes, points and curves, then the grid over
+    //    the ground; in wireframe shading (X-ray) the grid first, then points
+    //    and curves, then wires over everything.
     gl.enable(gl.DEPTH_TEST);
     this.target(this.fb.main);
     gl.clearBufferfv(gl.COLOR, 0, [0, 0, 0, 0]);
     gl.clearBufferfv(gl.DEPTH, 0, [0]);
-    if (!wire) this.drawGeometry("Main", lit, style);
+    if (!wire) {
+      this.drawGeometry("Main", lit, style);
+      this.drawItems("Main", lit, style);
+    }
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     gl.depthMask(false);
     if (ground) this.fullscreen("gridMain", lit);
     if (wire) {
+      gl.disable(gl.BLEND);
+      gl.depthMask(true);
+      this.drawItems("Main", lit, style);
+      gl.enable(gl.BLEND);
+      gl.depthMask(false);
       gl.disable(gl.DEPTH_TEST);
       this.drawGeometry("Wire", lit);
     }

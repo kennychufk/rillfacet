@@ -13,8 +13,10 @@ metadata, summary and every small track in full) followed by
 ``replay_chunk`` messages carrying the pose tracks: int16-quantized (the
 record's codec), delta-coded along time within the chunk and zlib-deflated,
 so a 16-env eval of 2,500 physics steps is about 3 MB on the wire instead
-of 32 MB. The client plays tracks as recorded: at time ``t`` each track
-shows its latest sample at or before ``t``; poses are interpolated. Image
+of 32 MB. The vertices of deformable meshes and curves, and their values,
+come the same way in their record's chunks. The client plays tracks as
+recorded: at time ``t`` each track shows its latest sample at or before
+``t``; poses, vertices and their values are interpolated. Image
 tracks stay out of that: a client that wants them asks, and gets
 ``replay_images`` messages of JPEG sheets.
 
@@ -33,8 +35,10 @@ import zlib
 
 import numpy as np
 
+from ..scene_api import Quantity
 from .images import encode_sheet
-from .record import encode_poses, load_images, read_index, read_record
+from .record import (encode_poses, encode_samples, is_samples, load_images,
+                     read_index, read_record)
 
 __all__ = ["ReplayData", "EvalLibrary", "RingMailbox", "CHUNK_TICKS",
            "IMAGE_CHUNK", "decode_chunk", "build_scene", "set_state", "main"]
@@ -59,7 +63,9 @@ def _json(x):
 
 class ReplayData:
     """One record prepared for the wire. ``record.tracks`` pose values may
-    be float ``[K, n, B, 7]`` arrays or :func:`encode_poses` dicts.
+    be float ``[K, n, B, 7]`` arrays or :func:`encode_poses` dicts, vertices
+    ``[K, n, V, 3]`` (and values ``[K, n, M]``) or :func:`encode_samples`
+    dicts.
     ``tick_seconds`` is the duration of one clock tick (a physics step for
     evals); ``source`` / ``name`` label it in the client."""
 
@@ -68,9 +74,7 @@ class ReplayData:
         self.meta, self.summary = meta, summary
         self.source, self.name = source, name
         self.tick_seconds = float(tick_seconds)
-        self.snapshot = record.snapshot
         self.tracks = []                  # (object, field, t, values | enc)
-        self.poses = []                   # track index -> absolute int16 q
         for (obj, field), (t, v) in sorted(record.tracks.items()):
             if field == "images":             # array, or read_record's dict
                 self.tracks.append((obj, field, t, v))
@@ -78,10 +82,38 @@ class ReplayData:
                     np.ndim(v) == 4 and np.shape(v)[-1] == 7)):
                 enc = v if isinstance(v, dict) else encode_poses(v)
                 self.tracks.append((obj, field, t, enc))
+            elif isinstance(v, dict):
+                self.tracks.append((obj, field, t, v))
+            elif is_samples(field, v):
+                v = np.asarray(v)
+                self.tracks.append((obj, field, t, encode_samples(
+                    v.reshape(*v.shape[:3], -1))))
             else:
                 self.tracks.append((obj, field, t, np.asarray(v)))
         self.duration = max((int(t[-1]) for _, _, t, _ in self.tracks
                              if len(t)), default=0)
+        self.snapshot = self._ranged(record.snapshot)
+
+    def _ranged(self, snapshot: dict) -> dict:
+        """``snapshot`` with the range of every quantity that has none: the
+        whole recording's, so its colors mean the same at every time."""
+        spans = {}
+        for obj, field, _, v in self.tracks:
+            if field != "values":
+                continue
+            if isinstance(v, dict):
+                lo = float(v["lo"][0])
+                spans[obj] = (lo, lo + float(v["span"]))
+            elif np.isfinite(v).any():
+                spans[obj] = (float(np.nanmin(v)), float(np.nanmax(v)))
+        objects = []
+        for o in snapshot["objects"]:
+            q = o["attrs"].get("quantity")
+            if q and q["range"] is None and o["name"] in spans:
+                o = dict(o, attrs=dict(o["attrs"], quantity=dict(
+                    q, range=spans[o["name"]])))
+            objects.append(o)
+        return dict(snapshot, objects=objects)
 
     def header(self, rid: int) -> dict:
         tracks = []
@@ -92,6 +124,12 @@ class ReplayData:
                 shape = v["shape"] if isinstance(v, dict) else v.shape
                 e["images"] = dict(samples=len(t),
                                    shape=[int(x) for x in shape[1:5]])
+            elif isinstance(v, dict) and "starts" in v:
+                K, *shape = (int(x) for x in v["shape"])
+                e["quant"] = dict(samples=K, shape=shape, bits=int(v["bits"]),
+                                  lo=np.asarray(v["lo"], np.float32),
+                                  span=float(v["span"]),
+                                  chunks=len(v["starts"]))
             elif isinstance(v, dict):
                 K, n, B, _ = (int(x) for x in v["shape"])
                 static = v["static_mask"].astype(bool)
@@ -119,6 +157,14 @@ class ReplayData:
     def chunks(self, rid: int):
         """``replay_chunk`` messages, in order (encoded on demand)."""
         for i, (_, field, _, v) in enumerate(self.tracks):
+            if isinstance(v, dict) and "starts" in v:
+                o, ends = v["offsets"], [*v["starts"][1:], int(v["shape"][0])]
+                for j, (k0, k1) in enumerate(zip(v["starts"], ends)):
+                    yield dict(type="replay_chunk", id=rid, track=i,
+                               start=int(k0), count=int(k1 - k0),
+                               shape=[int(x) for x in v["shape"][1:]],
+                               data=v["data"][o[j]:o[j + 1]])
+                continue
             if (field == "images" or not isinstance(v, dict)
                     or "pos_dq" not in v):
                 continue
@@ -183,8 +229,26 @@ def build_scene(scene, snapshot: dict) -> None:
         elif k == "boxes":
             scene.boxes(n, ar["lo"], ar["hi"], color=at["color"],
                         colors=ar.get("colors"))
+        elif k in ("mesh", "curves"):
+            q = at["quantity"]
+            kw = dict(instances=at["instances"], offsets=ar["offsets"],
+                      color=at["color"], instance_names=at["instance_names"],
+                      quantity=q and Quantity(q["name"], q["on"], unit=q["unit"],
+                                              range=q["range"],
+                                              colormap=q["colormap"]))
+            x = ar.get("vertices", np.zeros(
+                (at["instances"], at["num_vertices"], 3), np.float32))
+            if k == "mesh":
+                scene.deformable_mesh(n, x, ar["triangles"],
+                                      smooth=at["smooth"], **kw)
+            else:
+                scene.curves(n, x, ar["edges"], radius=at["radius"], **kw)
         elif k == "points":
-            scene.points(n, ar["points"], at["color"], at["radius"])
+            q = at.get("quantity")
+            scene.points(n, ar["points"], at["color"], at["radius"],
+                         q and Quantity(q["name"], unit=q["unit"],
+                                        range=q["range"],
+                                        colormap=q["colormap"]))
         elif k == "polyline":
             scene.polyline(n, ar["points"], at["color"], at["radius"],
                            at["closed"])
@@ -221,7 +285,12 @@ def set_state(scene, record, t: int) -> None:
                         colors=at.get((name, "colors")))
         elif o.kind == "labels" and (name, "values") in at:
             o.set_values(at[(name, "values")])
-        elif o.kind in ("points", "polyline") and (name, "points") in at:
+        elif o.kind in ("mesh", "curves") and (name, "vertices") in at:
+            o.set_vertices(at[(name, "vertices")], at.get((name, "values")))
+        elif o.kind == "points" and (name, "points") in at:
+            o.set_points(at[(name, "points")], at.get((name, "radii")),
+                         at.get((name, "values")))
+        elif o.kind == "polyline" and (name, "points") in at:
             o.set_points(at[(name, "points")])
         elif o.kind == "images" and (name, "images") in at:
             o.set_images(at[(name, "images")])
