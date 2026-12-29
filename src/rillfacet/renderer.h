@@ -30,47 +30,47 @@ namespace rillfacet {
 enum class Style : int { Studio, MatCap, EnvironmentPBR, Technical, Count };
 const char* style_name(Style s);
 
-// Colormaps for scalar quantities (QuantityStructure::colormap indexes these).
+/// Colormaps for scalar quantities (QuantityStructure::colormap indexes these).
 int colormap_count();
 const char* colormap_name(int i);
-glm::vec3 colormap_color(int map, float t);  // sRGB
+glm::vec3 colormap_color(int map, float t);  ///< sRGB
 
 enum class Theme : int { Dark, Light };
 
 enum class OutlineMode : int { Off, Silhouettes, SilhouettesAndCreases };
 
-// Blender's viewport shading modes: lit surfaces (in the chosen Style), or
-// see-through wireframes (X-ray).
+/// Blender's viewport shading modes: lit surfaces (in the chosen Style), or
+/// see-through wireframes (X-ray).
 enum class Shading : int { Solid, Wireframe };
 
-// One axis-aligned plane cutting away everything on its far side (for
-// structures with `sliced` set). Volume meshes show their interior at the cut.
+/// One axis-aligned plane cutting away everything on its far side (for
+/// structures with `sliced` set). Volume meshes show their interior at the cut.
 struct SlicePlane {
   bool enabled = false;
-  int axis = 0;         // 0 x, 1 y, 2 z
-  float offset = 0.0f;  // plane position along the axis
-  bool flip = false;    // cut away the other side
-  bool show = true;     // outline the plane
-  // (n, d): points with dot(n, x) > d are cut away.
+  int axis = 0;         ///< 0 x, 1 y, 2 z
+  float offset = 0.0f;  ///< plane position along the axis
+  bool flip = false;    ///< cut away the other side
+  bool show = true;     ///< outline the plane
+  /// (n, d): points with dot(n, x) > d are cut away.
   glm::vec4 equation() const;
 };
 
 struct RenderSettings {
   Shading shading = Shading::Solid;
-  Style style = Style::Studio;  // Solid shading look
+  Style style = Style::Studio;  ///< Solid shading look
   Theme theme = Theme::Dark;
 
-  bool wireframe = false;          // edge overlay on solid shading
+  bool wireframe = false;          ///< edge overlay on solid shading
   float wire_width = 1.0f;
-  float flat_edge_angle = 0.0f;    // hide edges between faces closer than this (deg); 0 = all edges
-  bool wire_object_colors = false; // wireframe shading: wires take the object's colors
-  float face_opacity = 0.0f;       // wireframe shading: faint face fill (Blender's X-ray alpha)
+  float flat_edge_angle = 0.0f;    ///< hide edges between faces closer than this (deg); 0 = all edges
+  bool wire_object_colors = false; ///< wireframe shading: wires take the object's colors
+  float face_opacity = 0.0f;       ///< wireframe shading: faint face fill (Blender's X-ray alpha)
   bool shadows = true;
   float shadow_strength = 0.6f;
-  glm::vec3 sun_dir{0.25f, -0.35f, 1.0f};  // toward the sun (PBR uses the environment's)
+  glm::vec3 sun_dir{0.25f, -0.35f, 1.0f};  ///< toward the sun (PBR uses the environment's)
   bool ssao = true;
   float ao_strength = 0.8f;
-  float ao_radius = 0.35f;  // world units
+  float ao_radius = 0.35f;  ///< world units
   OutlineMode outline = OutlineMode::Silhouettes;
   float outline_width = 1.0f;
   float exposure = 1.0f;
@@ -85,21 +85,21 @@ struct RenderSettings {
   MatcapPreset matcap = MatcapPreset::Clay;
   float matcap_tint = 1.0f;
   EnvironmentPreset environment = EnvironmentPreset::Studio;
-  std::string environment_file;  // optional .hdr overriding the preset
+  std::string environment_file;  ///< optional .hdr overriding the preset
   float env_intensity = 1.0f, env_rotation = 0.0f;
   float gooch_shift = 1.0f, gooch_contrast = 0.8f;
 
-  // Resets the toggles each style looks best with.
+  /// Resets the toggles each style looks best with.
   void apply_style_defaults(Style s);
 };
 
-// Where the grid is drawn: normally the ground (z = ground height). In an
-// axis-aligned orthographic side view, the view plane through the origin,
-// behind everything (Blender behavior): YZ when looking along X, XZ along Y.
+/// Where the grid is drawn: normally the ground (z = ground height). In an
+/// axis-aligned orthographic side view, the view plane through the origin,
+/// behind everything (Blender behavior): YZ when looking along X, XZ along Y.
 struct GridPlane {
-  int normal = 2;          // axis normal to the plane (0 x, 1 y, 2 z)
-  int u = 0, v = 1;        // in-plane axes
-  float offset = 0.0f;     // plane coordinate along `normal`
+  int normal = 2;          ///< axis normal to the plane (0 x, 1 y, 2 z)
+  int u = 0, v = 1;        ///< in-plane axes
+  float offset = 0.0f;     ///< plane coordinate along `normal`
   bool background = false;
 };
 GridPlane grid_plane(const Camera& camera, const RenderSettings& settings);

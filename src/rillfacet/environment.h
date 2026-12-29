@@ -18,8 +18,8 @@ class ShaderLibrary;
 
 struct EnvironmentImage {
   int width = 0, height = 0;
-  std::vector<float> rgb;          // linear radiance, row-major, top row = +z
-  glm::vec3 sun_dir{0, 0, 1};      // dominant light direction (for the shadow)
+  std::vector<float> rgb;          ///< linear radiance, row-major, top row = +z
+  glm::vec3 sun_dir{0, 0, 1};      ///< dominant light direction (for the shadow)
 };
 
 enum class EnvironmentPreset : int { Studio, Sky, Soft, Count };
@@ -29,9 +29,9 @@ bool load_hdr(const std::string& path, EnvironmentImage& out);
 
 enum class MatcapPreset : int { Clay, Porcelain, Chrome, Toon, Count };
 const char* matcap_name(MatcapPreset p);
-// RGBA8: rgb = sRGB shading, a = linear specular highlight.
+/// RGBA8: rgb = sRGB shading, a = linear specular highlight.
 std::vector<uint8_t> make_matcap(MatcapPreset preset, int size = 256);
-// Default "tint by object color" amount for a preset (0 for full-color pictures).
+/// Default "tint by object color" amount for a preset (0 for full-color pictures).
 float matcap_default_tint(MatcapPreset preset);
 
 // GPU copy of an environment: mip k holds the reflection for roughness

@@ -44,11 +44,11 @@ struct ViewerOptions {
   int width = 1600;
   int height = 960;
   bool headless = false;
-  // false: present without waiting for the display (mailbox, else immediate).
-  // A FIFO present blocks while the display is off or locked (1 s per frame
-  // on X11), so loops that pump frames from other work turn vsync off.
+  /// false: present without waiting for the display (mailbox, else immediate).
+  /// A FIFO present blocks while the display is off or locked (1 s per frame
+  /// on X11), so loops that pump frames from other work turn vsync off.
   bool vsync = true;
-  float max_fps = 0.0f;  // > 0: frame() sleeps to stay under this rate (0 = no cap)
+  float max_fps = 0.0f;  ///< > 0: frame() sleeps to stay under this rate (0 = no cap)
 };
 
 class Viewer {
@@ -61,23 +61,23 @@ class Viewer {
   Camera& camera() { return camera_; }
   RenderSettings& settings() { return settings_; }
   Selection& selection() { return selection_; }
-  Overlay& overlay() { return overlay_; }  // cleared every frame before the callback
+  Overlay& overlay() { return overlay_; }  ///< cleared every frame before the callback
   std::vector<Measurement>& measurements() { return measurements_; }
 
-  // Called every frame inside the ImGui frame (create windows, step a sim, ...).
+  /// Called every frame inside the ImGui frame (create windows, step a sim, ...).
   void set_callback(std::function<void()> fn) { callback_ = std::move(fn); }
 
-  bool frame();  // renders one frame; false once the window is closed
-  void run();    // frame() until closed
-  // Closes the window after the current frame (e.g. from the callback):
-  // the next frame() returns false, headless too.
+  bool frame();  ///< renders one frame; false once the window is closed
+  void run();    ///< frame() until closed
+  /// Closes the window after the current frame (e.g. from the callback):
+  /// the next frame() returns false, headless too.
   void request_close() { close_requested_ = true; }
-  // PNG of the last frame, including the UI.
+  /// PNG of the last frame, including the UI.
   bool screenshot(const std::string& png_path);
-  // PNG taken at the end of the next frame, with or without the UI.
+  /// PNG taken at the end of the next frame, with or without the UI.
   void request_screenshot(const std::string& png_path, bool with_ui);
-  // Video of every following frame: an .mp4 through ffmpeg when available,
-  // otherwise numbered PNGs next to `path`. Stops on window resize.
+  /// Video of every following frame: an .mp4 through ffmpeg when available,
+  /// otherwise numbered PNGs next to `path`. Stops on window resize.
   bool start_recording(const std::string& path, int fps = 30, bool with_ui = false);
   void stop_recording();
   bool recording() const { return video_ != nullptr || video_png_; }
@@ -86,34 +86,34 @@ class Viewer {
   bool vsync() const { return options_.vsync; }
   void set_max_fps(float fps) { options_.max_fps = fps; }
   float max_fps() const { return options_.max_fps; }
-  // ImGui texture id (ImTextureID) of a scene image, for ImGui::Image.
-  // Uploads the image if it changed; 0 when the scene has no such image.
+  /// ImGui texture id (ImTextureID) of a scene image, for ImGui::Image.
+  /// Uploads the image if it changed; 0 when the scene has no such image.
   uint64_t image_texture(const std::string& name);
 
   void frame_all(bool animate = true);
   void frame_selection();
-  // Ray under the mouse cursor (pixels, origin top-left).
+  /// Ray under the mouse cursor (pixels, origin top-left).
   Ray mouse_ray() const;
   glm::vec2 mouse() const;
   glm::vec2 viewport() const { return {float(renderer_->width()), float(renderer_->height())}; }
-  // Exact 3D hit under a pixel (reads the last frame's id buffer).
+  /// Exact 3D hit under a pixel (reads the last frame's id buffer).
   Hit pick(float x, float y);
   float frame_seconds() const { return dt_; }
-  // Desktop UI scale (2 at 200%): multiply hard-coded ImGui sizes and positions by it.
+  /// Desktop UI scale (2 at 200%): multiply hard-coded ImGui sizes and positions by it.
   float ui_scale() const;
-  // The window area not covered by docked panels as (min x, min y, max x, max y),
-  // in window units; the whole window while the UI is hidden. Updated each frame.
+  /// The window area not covered by docked panels as (min x, min y, max x, max y),
+  /// in window units; the whole window while the UI is hidden. Updated each frame.
   glm::vec4 view_area() const { return view_area_; }
 
-  // Ctrl+LMB drag (off by default). The begin/to/end calls script a drag
-  // without the mouse, e.g. for tests or recorded interactions.
+  /// Ctrl+LMB drag (off by default). The begin/to/end calls script a drag
+  /// without the mouse, e.g. for tests or recorded interactions.
   void set_drag_enabled(bool on);
   bool drag_enabled() const { return drag_enabled_; }
   const Drag& drag() const { return drag_; }
-  bool begin_drag(float x, float y);  // grab what is under pixel (x, y); false if nothing draggable
-  void drag_to(float x, float y);     // target := cursor ray at pixel (x, y) on the drag plane
-  void end_drag();                    // Released, then Idle
-  void cancel_drag();                 // Idle at once, no Released (e.g. the scene was rebuilt)
+  bool begin_drag(float x, float y);  ///< grab what is under pixel (x, y); false if nothing draggable
+  void drag_to(float x, float y);     ///< target := cursor ray at pixel (x, y) on the drag plane
+  void end_drag();                    ///< Released, then Idle
+  void cancel_drag();                 ///< Idle at once, no Released (e.g. the scene was rebuilt)
   ImFont* mono_font() const { return mono_font_; }
 
  private:

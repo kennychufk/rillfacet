@@ -161,50 +161,56 @@ NB_MODULE(_rillfacet, m) {
   m.doc() = "rillfacet: real-time scientific viewer (WebGPU)";
 
   // ---- Enums ----
-  nb::enum_<ElementKind>(m, "ElementKind", nb::is_arithmetic())
+  nb::enum_<ElementKind>(m, "ElementKind", nb::is_arithmetic(),
+      "What a quantity lives on. Surface meshes: Vertex, Edge, Face, Segment. Curves: Vertex, Edge.\nVolume meshes: Vertex, Cell. Points: Vertex.")
       .value("Vertex", ElementKind::Vertex)
       .value("Edge", ElementKind::Edge)
       .value("Face", ElementKind::Face)
       .value("Segment", ElementKind::Segment)
       .value("Cell", ElementKind::Cell);
-  nb::enum_<QuantityType>(m, "QuantityType", nb::is_arithmetic())
+  nb::enum_<QuantityType>(m, "QuantityType", nb::is_arithmetic(), "What a quantity holds per element.")
       .value("Scalar", QuantityType::Scalar)
       .value("Vector", QuantityType::Vector)
       .value("Color", QuantityType::Color);
-  nb::enum_<ColorSource>(m, "ColorSource", nb::is_arithmetic())
+  nb::enum_<ColorSource>(m, "ColorSource", nb::is_arithmetic(),
+      "What colors a structure: its `color`, one color per segment, a quantity, or a texture.")
       .value("Uniform", ColorSource::Uniform)
       .value("SegmentPalette", ColorSource::SegmentPalette)
       .value("Quantity", ColorSource::Quantity)
       .value("Texture", ColorSource::Texture);
-  nb::enum_<Style>(m, "Style", nb::is_arithmetic())
+  nb::enum_<Style>(m, "Style", nb::is_arithmetic(),
+      "The look of solid shading. Setting RenderSettings.style also resets the toggles it looks best with.")
       .value("Studio", Style::Studio)
       .value("MatCap", Style::MatCap)
       .value("EnvironmentPBR", Style::EnvironmentPBR)
       .value("Technical", Style::Technical);
-  nb::enum_<Theme>(m, "Theme", nb::is_arithmetic()).value("Dark", Theme::Dark).value("Light", Theme::Light);
-  nb::enum_<Shading>(m, "Shading", nb::is_arithmetic()).value("Solid", Shading::Solid).value("Wireframe", Shading::Wireframe);
-  nb::enum_<OutlineMode>(m, "OutlineMode", nb::is_arithmetic())
+  nb::enum_<Theme>(m, "Theme", nb::is_arithmetic(), "Background brightness.").value("Dark", Theme::Dark).value("Light", Theme::Light);
+  nb::enum_<Shading>(m, "Shading", nb::is_arithmetic(),
+      "Lit surfaces, or see-through wireframes.").value("Solid", Shading::Solid).value("Wireframe", Shading::Wireframe);
+  nb::enum_<OutlineMode>(m, "OutlineMode", nb::is_arithmetic(),
+      "Dark outlines around objects, and along sharp edges too.")
       .value("Off", OutlineMode::Off)
       .value("Silhouettes", OutlineMode::Silhouettes)
       .value("SilhouettesAndCreases", OutlineMode::SilhouettesAndCreases);
-  nb::enum_<PickMode>(m, "PickMode", nb::is_arithmetic())
+  nb::enum_<PickMode>(m, "PickMode", nb::is_arithmetic(),
+      "What a click selects.")
       .value("Vertex", PickMode::Vertex)
       .value("Edge", PickMode::Edge)
       .value("Face", PickMode::Face)
       .value("Body", PickMode::Segment);
-  nb::enum_<ViewPreset>(m, "ViewPreset", nb::is_arithmetic())
+  nb::enum_<ViewPreset>(m, "ViewPreset", nb::is_arithmetic(), "Axis views of Camera.set_view.")
       .value("Front", ViewPreset::Front)
       .value("Back", ViewPreset::Back)
       .value("Right", ViewPreset::Right)
       .value("Left", ViewPreset::Left)
       .value("Top", ViewPreset::Top)
       .value("Bottom", ViewPreset::Bottom);
-  nb::enum_<MatcapPreset>(m, "MatcapPreset", nb::is_arithmetic())
+  nb::enum_<MatcapPreset>(m, "MatcapPreset", nb::is_arithmetic(), "Pictures of a lit sphere for Style.MatCap.")
       .value("Clay", MatcapPreset::Clay)
       .value("Porcelain", MatcapPreset::Porcelain)
       .value("Chrome", MatcapPreset::Chrome)
       .value("Toon", MatcapPreset::Toon);
-  nb::enum_<EnvironmentPreset>(m, "EnvironmentPreset", nb::is_arithmetic())
+  nb::enum_<EnvironmentPreset>(m, "EnvironmentPreset", nb::is_arithmetic(), "Lighting of Style.EnvironmentPBR.")
       .value("Studio", EnvironmentPreset::Studio)
       .value("Sky", EnvironmentPreset::Sky)
       .value("Soft", EnvironmentPreset::Soft);
@@ -213,7 +219,7 @@ NB_MODULE(_rillfacet, m) {
     std::vector<std::string> names;
     for (int i = 0; i < colormap_count(); ++i) names.push_back(colormap_name(i));
     return names;
-  });
+  }, "Names that QuantityStructure.colormap takes.");
 
   m.def("font_atlas", [](const std::string& path) {
     // The 3D-label font exactly as the renderer builds it (SDF atlas + glyph
@@ -239,109 +245,160 @@ NB_MODULE(_rillfacet, m) {
   }, nb::arg("path") = "", "SDF atlas [H, W] uint8 and glyph metrics (advance, uv, offset, size) of the label font.");
 
   // ---- Quantities and structures ----
-  nb::class_<Quantity>(m, "Quantity")
-      .def_ro("name", &Quantity::name)
-      .def_ro("on", &Quantity::on)
-      .def_ro("type", &Quantity::type)
-      .def_prop_ro("data", [](const Quantity& q) { return to_numpy(q.data, q.dims); })
-      .def_rw("show_arrows", &Quantity::show_arrows)
-      .def_rw("arrow_scale", &Quantity::arrow_scale)
-      .def_rw("arrow_radius", &Quantity::arrow_radius)
-      .def_rw("arrow_color", &Quantity::arrow_color);
+  nb::class_<Quantity>(m, "Quantity",
+      "Values attached to the elements of a structure, made by add_scalar / add_vector / add_color.")
+      .def_ro("name", &Quantity::name,
+           "Name it was added with.")
+      .def_ro("on", &Quantity::on,
+           "ElementKind it lives on.")
+      .def_ro("type", &Quantity::type,
+           "Scalar, Vector or Color.")
+      .def_prop_ro("data", [](const Quantity& q) { return to_numpy(q.data, q.dims); },
+                   "A copy of the values: [n], or [n, 3] for vectors and colors.")
+      .def_rw("show_arrows", &Quantity::show_arrows,
+           "Vectors: draw them as arrows at their elements.")
+      .def_rw("arrow_scale", &Quantity::arrow_scale,
+           "World length of an arrow per unit of the vector.")
+      .def_rw("arrow_radius", &Quantity::arrow_radius,
+           "Shaft radius in world units; 0 chooses one from the lengths.")
+      .def_rw("arrow_color", &Quantity::arrow_color,
+           "sRGB in 0..1.");
 
-  nb::class_<Structure>(m, "Structure")
-      .def_prop_ro("name", &Structure::name)
-      .def_prop_ro("id", &Structure::id)
-      .def_prop_ro("kind", [](const Structure& s) { return std::string(structure_kind_name(s.kind())); })
-      .def_rw("visible", &Structure::visible)
-      .def_rw("opacity", &Structure::opacity)
-      .def_rw("sliced", &Structure::sliced)
+  nb::class_<Structure>(m, "Structure",
+      "What every structure has: a name, visibility, opacity and a placement.")
+      .def_prop_ro("name", &Structure::name,
+           "Name it was added with.")
+      .def_prop_ro("id", &Structure::id,
+           "Nonzero number that picks, drags and selections report.")
+      .def_prop_ro("kind", [](const Structure& s) { return std::string(structure_kind_name(s.kind())); },
+                   "The kind of structure, as text.")
+      .def_rw("visible", &Structure::visible,
+           "Whether it is drawn.")
+      .def_rw("opacity", &Structure::opacity,
+           "0..1. Below 1 it is see-through and cannot be picked.")
+      .def_rw("sliced", &Structure::sliced,
+           "Whether the slice plane cuts it.")
       .def_rw("draggable", &Structure::draggable, "Ctrl+LMB can grab it (when the viewer's drag is enabled).")
       .def_prop_rw("transform", [](const Structure& s) { return mat4_to_numpy(s.transform()); },
                     [](Structure& s, nb::handle T) { s.set_transform(mat4_from(T)); },
-                    "4x4 world-from-local placement. Once set, geometry setters take local coordinates.")
+                    "4x4 world-from-local placement, row-major. Once it is set, geometry setters take local coordinates,\n"
+                    "while positions, bounds and picks are in the world. The cheap way to move a whole structure.")
       .def("bounds", [](const Structure& s) -> nb::object {
         glm::vec3 lo, hi;
         if (!s.bounds(lo, hi)) return nb::none();
         return nb::make_tuple(lo, hi);
-      });
+      }, "(low corner, high corner) of the visible parts in the world, or None when empty.");
 
   auto touch = [](QuantityStructure& q) { q.touch_attributes(); };
-  nb::class_<QuantityStructure, Structure>(m, "QuantityStructure")
-      .def("count", &QuantityStructure::count)
+  nb::class_<QuantityStructure, Structure>(m, "QuantityStructure",
+      "A structure whose elements carry quantities and can be colored by one of them.")
+      .def("count", &QuantityStructure::count, nb::arg("kind"),
+           "Number of elements of a kind.")
       .def_prop_rw("color", [](const QuantityStructure& q) { return q.color; },
-                    [touch](QuantityStructure& q, glm::vec3 c) { q.color = c; touch(q); })
+                    [touch](QuantityStructure& q, glm::vec3 c) { q.color = c; touch(q); },
+                    "sRGB in 0..1, shown with ColorSource.Uniform.")
       .def_prop_rw("color_source", [](const QuantityStructure& q) { return q.color_source; },
-                    [touch](QuantityStructure& q, ColorSource c) { q.color_source = c; touch(q); })
+                    [touch](QuantityStructure& q, ColorSource c) { q.color_source = c; touch(q); },
+                    "What it is colored by (ColorSource). Set it to Quantity to show `color_quantity`.")
       // Names the quantity used when color_source is Quantity; setting it does
       // not change color_source (the C++ field behaves the same way).
       .def_prop_rw("color_quantity", [](const QuantityStructure& q) { return q.color_quantity; },
                     [touch](QuantityStructure& q, const std::string& n) {
                       q.color_quantity = n;
                       touch(q);
-                    })
+                    }, "Name of the quantity shown with ColorSource.Quantity. Setting it does not change color_source.")
       .def_prop_rw("colormap", [](const QuantityStructure& q) { return std::string(colormap_name(q.colormap)); },
-                    [](QuantityStructure& q, nb::handle h) { q.colormap = colormap_index(h); })
+                    [](QuantityStructure& q, nb::handle h) { q.colormap = colormap_index(h); },
+                    "One of colormap_names().")
       .def_prop_rw("range", [](const QuantityStructure& q) { return q.range; },
                     [](QuantityStructure& q, glm::vec2 r) {
                       q.range = r;
                       q.auto_range = false;
-                    })
-      .def_rw("auto_range", &QuantityStructure::auto_range)
-      .def_rw("isolines", &QuantityStructure::isolines)
-      .def_rw("isoline_spacing", &QuantityStructure::isoline_spacing)
-      .def_rw("metallic", &QuantityStructure::metallic)
-      .def_rw("roughness", &QuantityStructure::roughness)
+                    }, "(low, high) values that the colormap spans. Setting it turns auto_range off.")
+      .def_rw("auto_range", &QuantityStructure::auto_range,
+           "Span the current values instead of `range`.")
+      .def_rw("isolines", &QuantityStructure::isolines,
+           "Draw lines of equal value.")
+      .def_rw("isoline_spacing", &QuantityStructure::isoline_spacing,
+           "Value between two isolines.")
+      .def_rw("metallic", &QuantityStructure::metallic,
+           "0..1, used by Style.EnvironmentPBR.")
+      .def_rw("roughness", &QuantityStructure::roughness,
+           "0..1, used by Style.EnvironmentPBR.")
       .def("add_scalar", [](QuantityStructure& q, const std::string& name, ElementKind on, nb::handle v) -> Quantity& {
              return q.add_scalar(name, on, as_vector<float>(v));
-           }, nb::arg("name"), nb::arg("on"), nb::arg("values"), nb::rv_policy::reference_internal)
+           }, nb::arg("name"), nb::arg("on"), nb::arg("values"), nb::rv_policy::reference_internal,
+           "One number per element, [n]. A name that exists gets new values and keeps its display settings, so\n"
+           "call it every frame to animate. Shown once color_source is Quantity and color_quantity is `name`.")
       .def("add_vector", [](QuantityStructure& q, const std::string& name, ElementKind on, nb::handle v) -> Quantity& {
              return q.add_vector(name, on, as_vector<float>(v));
-           }, nb::arg("name"), nb::arg("on"), nb::arg("vectors"), nb::rv_policy::reference_internal)
+           }, nb::arg("name"), nb::arg("on"), nb::arg("vectors"), nb::rv_policy::reference_internal,
+           "One vector per element, [n, 3]. Colors by magnitude; set `show_arrows` on the result for arrows.")
       .def("add_color", [](QuantityStructure& q, const std::string& name, ElementKind on, nb::handle v) -> Quantity& {
              return q.add_color(name, on, as_vector<float>(v));
-           }, nb::arg("name"), nb::arg("on"), nb::arg("rgb"), nb::rv_policy::reference_internal)
+           }, nb::arg("name"), nb::arg("on"), nb::arg("rgb"), nb::rv_policy::reference_internal,
+           "One sRGB color per element, [n, 3] in 0..1.")
       .def("quantity", nb::overload_cast<const std::string&>(&QuantityStructure::quantity),
-           nb::rv_policy::reference_internal)
-      .def("remove_quantity", &QuantityStructure::remove_quantity)
+           nb::arg("name"), nb::rv_policy::reference_internal, "The quantity of that name, or None.")
+      .def("remove_quantity", &QuantityStructure::remove_quantity, nb::arg("name"),
+           "Drop a quantity.")
       .def("touch_attributes", &QuantityStructure::touch_attributes,
            "Mark display settings changed when fields were written in place.")
       .def_prop_ro("quantity_names", [](const QuantityStructure& q) {
         std::vector<std::string> n;
         for (const Quantity& x : q.quantities()) n.push_back(x.name);
         return n;
-      });
+      }, "Names of its quantities.");
 
-  nb::class_<SurfaceMesh, QuantityStructure>(m, "SurfaceMesh")
+  nb::class_<SurfaceMesh, QuantityStructure>(m, "SurfaceMesh",
+      "A triangle mesh. Its triangles can be grouped into segments, e.g. one per rigid body.")
       .def("set_geometry", [](SurfaceMesh& s, nb::handle v, nb::handle t) {
         auto va = as_vector<float>(v);
         auto ta = as_vector<uint32_t>(t);
         s.set_geometry(va.data(), va.size() / 3, ta.data(), ta.size() / 3);
-      }, nb::arg("vertices"), nb::arg("triangles"))
+      }, nb::arg("vertices"), nb::arg("triangles"),
+         "Vertices [V, 3] and triangles [T, 3] (indices). Either winding shows.")
       .def("set_positions", [](SurfaceMesh& s, nb::handle v) {
         Array<float> a(v);
         if (a.size() != s.positions().size()) throw nb::value_error("vertex count changed; use set_geometry");
         s.set_positions(a.data());
-      })
+      }, nb::arg("vertices"), "New positions [V, 3] of the same vertices, e.g. every simulation step.")
       .def("set_segments", [](SurfaceMesh& s, nb::handle offsets, std::vector<std::string> names) {
         s.set_segments(as_vector<uint32_t>(offsets), std::move(names));
-      }, nb::arg("triangle_offsets"), nb::arg("names") = std::vector<std::string>{})
-      .def("set_segment_visible", &SurfaceMesh::set_segment_visible)
-      .def("segment_visible", &SurfaceMesh::segment_visible)
-      .def("segment_hidden_by_app", &SurfaceMesh::segment_hidden_by_app)
-      .def("set_segment_hidden_by_user", &SurfaceMesh::set_segment_hidden_by_user)
-      .def("segment_hidden_by_user", &SurfaceMesh::segment_hidden_by_user)
-      .def("unhide_all_by_user", &SurfaceMesh::unhide_all_by_user)
-      .def("set_segment_color", &SurfaceMesh::set_segment_color)
-      .def("segment_color", &SurfaceMesh::segment_color)
-      .def("segment_name", &SurfaceMesh::segment_name)
-      .def("segment_of_face", &SurfaceMesh::segment_of_face)
-      .def("segment_of_vertex", &SurfaceMesh::segment_of_vertex)
-      .def_prop_ro("num_vertices", &SurfaceMesh::num_vertices)
-      .def_prop_ro("num_faces", &SurfaceMesh::num_faces)
-      .def_prop_ro("num_segments", &SurfaceMesh::num_segments)
-      .def_prop_ro("num_edges", &SurfaceMesh::num_edges)
-      .def_prop_ro("positions", [](const SurfaceMesh& s) { return to_numpy(s.positions(), 3); })
+      }, nb::arg("triangle_offsets"), nb::arg("names") = std::vector<std::string>{},
+         "Group the triangles: segment k is triangles offsets[k] to offsets[k + 1], so S segments need [S + 1].")
+      .def("set_segment_visible", &SurfaceMesh::set_segment_visible, nb::arg("segment"), nb::arg("visible"),
+           "Show or hide a segment. Separate from what the user hides with H.")
+      .def("segment_visible", &SurfaceMesh::segment_visible, nb::arg("segment"),
+           "Whether neither the application nor the user hides it.")
+      .def("segment_hidden_by_app", &SurfaceMesh::segment_hidden_by_app, nb::arg("segment"),
+           "Hidden with set_segment_visible.")
+      .def("set_segment_hidden_by_user", &SurfaceMesh::set_segment_hidden_by_user, nb::arg("segment"), nb::arg("hidden"),
+           "Hide or show it as the H key does.")
+      .def("segment_hidden_by_user", &SurfaceMesh::segment_hidden_by_user, nb::arg("segment"),
+           "Hidden in the viewer, with H or the body list.")
+      .def("unhide_all_by_user", &SurfaceMesh::unhide_all_by_user,
+           "Show all that the user hid. Returns how many came back.")
+      .def("set_segment_color", &SurfaceMesh::set_segment_color, nb::arg("segment"), nb::arg("rgb"),
+           "Color shown with ColorSource.SegmentPalette, sRGB in 0..1.")
+      .def("segment_color", &SurfaceMesh::segment_color, nb::arg("segment"),
+           "Its color, sRGB in 0..1.")
+      .def("segment_name", &SurfaceMesh::segment_name, nb::arg("segment"),
+           "Its name.")
+      .def("segment_of_face", &SurfaceMesh::segment_of_face, nb::arg("face"),
+           "The segment a triangle belongs to.")
+      .def("segment_of_vertex", &SurfaceMesh::segment_of_vertex, nb::arg("vertex"),
+           "The segment a vertex belongs to.")
+      .def_prop_ro("num_vertices", &SurfaceMesh::num_vertices,
+           "Number of vertices.")
+      .def_prop_ro("num_faces", &SurfaceMesh::num_faces,
+           "Number of triangles.")
+      .def_prop_ro("num_segments", &SurfaceMesh::num_segments,
+           "Number of segments.")
+      .def_prop_ro("num_edges", &SurfaceMesh::num_edges,
+           "Number of unique edges.")
+      .def_prop_ro("positions", [](const SurfaceMesh& s) { return to_numpy(s.positions(), 3); },
+                   "A copy of the vertices [V, 3], in the world.")
       .def_prop_ro("edges", [](const SurfaceMesh& s) {
         const auto& e = s.edges();
         return rfpy::new_array<uint32_t>(std::vector<uint32_t>(e.begin(), e.end()), {e.size() / 2, 2});
@@ -358,153 +415,231 @@ NB_MODULE(_rillfacet, m) {
               "the image's top); needs UVs, works with any color source.")
       .def_rw("normal_scale", &SurfaceMesh::normal_scale, "Scale of the normal map's x and y.")
       .def_rw("unlit", &SurfaceMesh::unlit, "Show the base color as is, without lighting.")
-      .def_rw("smooth_shading", &SurfaceMesh::smooth_shading)
-      .def_rw("rigid_segments", &SurfaceMesh::rigid_segments);
+      .def_rw("smooth_shading", &SurfaceMesh::smooth_shading,
+           "Interpolate normals over the mesh instead of flat faces.")
+      .def_rw("rigid_segments", &SurfaceMesh::rigid_segments,
+           "Promise that segments only move rigidly: hidden flat edges are then found once, not every frame.");
 
-  nb::class_<PointCloud, QuantityStructure>(m, "PointCloud")
+  nb::class_<PointCloud, QuantityStructure>(m, "PointCloud",
+      "Spheres, round at any zoom. Quantities live on Vertex.")
       .def("set_points", [](PointCloud& p, nb::handle xyz, nb::object radii) {
         auto a = as_vector<float>(xyz);
         std::vector<float> r;
         if (!radii.is_none()) r = as_vector<float>(radii);
         p.set_points(a.data(), a.size() / 3, r.empty() ? nullptr : r.data());
-      }, nb::arg("points"), nb::arg("radii") = nb::none())
-      .def_prop_ro("size", &PointCloud::size)
-      .def_rw("radius", &PointCloud::radius);
+      }, nb::arg("points"), nb::arg("radii") = nb::none(),
+         "Centers [n, 3], and a world radius for each [n] (default: `radius` for all). Any number, every frame.")
+      .def_prop_ro("size", &PointCloud::size,
+           "Number of points.")
+      .def_rw("radius", &PointCloud::radius,
+           "World radius of points without one of their own.");
 
-  nb::class_<CurveNetwork, QuantityStructure>(m, "CurveNetwork")
+  nb::class_<CurveNetwork, QuantityStructure>(m, "CurveNetwork",
+      "Nodes joined by edges, drawn as tubes. Quantities live on Vertex (nodes) or Edge.")
       .def("set_nodes", [](CurveNetwork& c, nb::handle xyz) {
         auto a = as_vector<float>(xyz);
         c.set_nodes(a.data(), a.size() / 3);
-      })
+      }, nb::arg("points"), "Node positions [n, 3]. The same number of nodes keeps the edges.")
       .def("set_edges", [](CurveNetwork& c, nb::handle e) {
         auto a = as_vector<uint32_t>(e);
         c.set_edges(a.data(), a.size() / 2);
-      })
+      }, nb::arg("edges"), "Pairs of node indices [m, 2].")
       .def("set_polyline", [](CurveNetwork& c, nb::handle xyz, bool closed) {
         auto a = as_vector<float>(xyz);
         c.set_polyline(a.data(), a.size() / 3, closed);
-      }, nb::arg("points"), nb::arg("closed") = false)
-      .def_prop_ro("num_nodes", &CurveNetwork::num_nodes)
-      .def_prop_ro("num_edges", &CurveNetwork::num_edges)
-      .def_rw("radius", &CurveNetwork::radius);
+      }, nb::arg("points"), nb::arg("closed") = false,
+         "One tube through points [n, 3], back to the first one if `closed`.")
+      .def_prop_ro("num_nodes", &CurveNetwork::num_nodes,
+           "Number of nodes.")
+      .def_prop_ro("num_edges", &CurveNetwork::num_edges,
+           "Number of edges.")
+      .def_rw("radius", &CurveNetwork::radius,
+           "World radius of the tubes. Below about 2 pixels on screen the outline covers their color.");
 
-  nb::class_<VolumeMesh, QuantityStructure>(m, "VolumeMesh")
+  nb::class_<VolumeMesh, QuantityStructure>(m, "VolumeMesh",
+      "A tetrahedral mesh. Shows its boundary; the slice plane cuts it open and fills in the cut.\nQuantities live on Vertex or Cell (tetrahedra).")
       .def("set_geometry", [](VolumeMesh& v, nb::handle xyz, nb::handle tets) {
         auto a = as_vector<float>(xyz);
         auto t = as_vector<uint32_t>(tets);
         v.set_geometry(a.data(), a.size() / 3, t.data(), t.size() / 4);
-      }, nb::arg("vertices"), nb::arg("tets"))
+      }, nb::arg("vertices"), nb::arg("tets"),
+         "Vertices [V, 3] and tetrahedra [C, 4] (indices).")
       .def("set_positions", [](VolumeMesh& v, nb::handle xyz) {
         Array<float> a(xyz);
         if (a.size() != v.positions().size()) throw nb::value_error("vertex count changed; use set_geometry");
         v.set_positions(a.data());
-      })
-      .def_prop_ro("num_vertices", &VolumeMesh::num_vertices)
-      .def_prop_ro("num_cells", &VolumeMesh::num_cells);
+      }, nb::arg("vertices"), "New positions [V, 3] of the same vertices, e.g. every simulation step.")
+      .def_prop_ro("num_vertices", &VolumeMesh::num_vertices,
+           "Number of vertices.")
+      .def_prop_ro("num_cells", &VolumeMesh::num_cells,
+           "Number of tetrahedra.");
 
-  nb::class_<VectorSet, Structure>(m, "VectorSet")
+  nb::class_<VectorSet, Structure>(m, "VectorSet",
+      "Arrows from origins along vectors.")
       .def("set_vectors", [](VectorSet& v, nb::handle o, nb::handle d) {
         auto a = as_vector<float>(o);
         auto b = as_vector<float>(d);
         if (a.size() != b.size()) throw nb::value_error("origins and vectors differ in length");
         v.set_vectors(a.data(), b.data(), a.size() / 3);
-      })
-      .def_prop_ro("size", &VectorSet::size)
-      .def_rw("radius", &VectorSet::radius)
-      .def_rw("length_scale", &VectorSet::length_scale)
-      .def_rw("color", &VectorSet::color);
+      }, nb::arg("origins"), nb::arg("vectors"), "Arrows from origins [n, 3] along vectors [n, 3].")
+      .def_prop_ro("size", &VectorSet::size,
+           "Number of arrows.")
+      .def_rw("radius", &VectorSet::radius,
+           "Shaft radius in world units.")
+      .def_rw("length_scale", &VectorSet::length_scale,
+           "World length of an arrow per unit of its vector.")
+      .def_rw("color", &VectorSet::color,
+           "sRGB in 0..1.");
 
   auto ref = nb::rv_policy::reference_internal;
-  nb::class_<Scene>(m, "Scene")
-      .def("add_mesh", &Scene::add_mesh, ref)
-      .def("add_points", &Scene::add_points, ref)
-      .def("add_curves", &Scene::add_curves, ref)
-      .def("add_volume", &Scene::add_volume, ref)
-      .def("add_vectors", &Scene::add_vectors, ref)
-      .def("remove", &Scene::remove)
-      .def("clear", &Scene::clear)
-      .def("get", [](const Scene& s, const std::string& name) { return s.find(name); }, ref)
+  nb::class_<Scene>(m, "Scene",
+      "The structures and images of a viewer, by name (Viewer.scene). Adding a name again replaces the old\nstructure, whose handles must not be used any more.")
+      .def("add_mesh", &Scene::add_mesh, nb::arg("name"), ref,
+           "An empty SurfaceMesh. Fill it with set_geometry.")
+      .def("add_points", &Scene::add_points, nb::arg("name"), ref,
+           "An empty PointCloud. Fill it with set_points.")
+      .def("add_curves", &Scene::add_curves, nb::arg("name"), ref,
+           "An empty CurveNetwork. Fill it with set_polyline, or set_nodes and set_edges.")
+      .def("add_volume", &Scene::add_volume, nb::arg("name"), ref,
+           "An empty VolumeMesh. Fill it with set_geometry.")
+      .def("add_vectors", &Scene::add_vectors, nb::arg("name"), ref,
+           "An empty VectorSet. Fill it with set_vectors.")
+      .def("remove", &Scene::remove, nb::arg("name"),
+           "Remove a structure. Its handles must not be used any more.")
+      .def("clear", &Scene::clear,
+           "Remove every structure.")
+      .def("get", [](const Scene& s, const std::string& name) { return s.find(name); }, nb::arg("name"), ref,
+           "The structure of that name, or None.")
       .def_prop_ro("names", [](const Scene& s) {
         std::vector<std::string> n;
         for (const auto& x : s.structures()) n.push_back(x->name());
         return n;
-      })
+      }, "Names of the structures.")
       .def("bounds", [](const Scene& s) -> nb::object {
         glm::vec3 lo, hi;
         if (!s.bounds(lo, hi)) return nb::none();
         return nb::make_tuple(lo, hi);
-      })
+      }, "(low corner, high corner) of all that is visible, or None when empty.")
       .def("set_image", [](Scene& s, const std::string& name, nb::handle image) {
         uint32_t w = 0, h = 0;
         auto rgba = image_rgba8(image, w, h);
         s.set_image(name, w, h, std::move(rgba));
       }, nb::arg("name"), nb::arg("image"),
          "Named [H, W, 3|4] image (uint8, or floats in 0..1), top row first; replaces any previous one.")
-      .def("remove_image", &Scene::remove_image)
-      .def("has_image", [](const Scene& s, const std::string& name) { return s.image(name) != nullptr; })
+      .def("remove_image", &Scene::remove_image, nb::arg("name"),
+           "Drop an image.")
+      .def("has_image", [](const Scene& s, const std::string& name) { return s.image(name) != nullptr; },
+           nb::arg("name"), "Whether there is an image of that name.")
       .def("image_size", [](const Scene& s, const std::string& name) -> nb::object {
         const Scene::Image* im = s.image(name);
         if (!im) return nb::none();
         return nb::make_tuple(im->height, im->width);
-      }, "(height, width) of an image, or None.");
+      }, nb::arg("name"), "(height, width) of an image, or None.");
 
   // ---- Settings, camera, selection, overlay ----
-  nb::class_<SlicePlane>(m, "SlicePlane")
-      .def_rw("enabled", &SlicePlane::enabled)
-      .def_rw("axis", &SlicePlane::axis)
-      .def_rw("offset", &SlicePlane::offset)
-      .def_rw("flip", &SlicePlane::flip)
-      .def_rw("show", &SlicePlane::show);
+  nb::class_<SlicePlane>(m, "SlicePlane",
+      "An axis-aligned plane that cuts away everything on one side (RenderSettings.slice).")
+      .def_rw("enabled", &SlicePlane::enabled,
+           "Whether it cuts.")
+      .def_rw("axis", &SlicePlane::axis,
+           "Its normal: 0 x, 1 y, 2 z.")
+      .def_rw("offset", &SlicePlane::offset,
+           "Its position along the axis.")
+      .def_rw("flip", &SlicePlane::flip,
+           "Cut away the other side.")
+      .def_rw("show", &SlicePlane::show,
+           "Outline the plane.");
 
-  nb::class_<RenderSettings>(m, "RenderSettings")
-      .def_rw("shading", &RenderSettings::shading)
+  nb::class_<RenderSettings>(m, "RenderSettings",
+      "How the scene is drawn (Viewer.settings); the Display panel edits the same values.")
+      .def_rw("shading", &RenderSettings::shading,
+           "Solid or Wireframe.")
       .def_prop_rw("style", [](const RenderSettings& s) { return s.style; },
-                    [](RenderSettings& s, Style st) { s.apply_style_defaults(st); })
-      .def_rw("theme", &RenderSettings::theme)
-      .def_rw("wireframe", &RenderSettings::wireframe)
-      .def_rw("wire_width", &RenderSettings::wire_width)
-      .def_rw("flat_edge_angle", &RenderSettings::flat_edge_angle)
-      .def_rw("wire_object_colors", &RenderSettings::wire_object_colors)
-      .def_rw("face_opacity", &RenderSettings::face_opacity)
-      .def_rw("shadows", &RenderSettings::shadows)
-      .def_rw("shadow_strength", &RenderSettings::shadow_strength)
-      .def_rw("sun_dir", &RenderSettings::sun_dir)
-      .def_rw("ssao", &RenderSettings::ssao)
-      .def_rw("ao_strength", &RenderSettings::ao_strength)
-      .def_rw("ao_radius", &RenderSettings::ao_radius)
-      .def_rw("outline", &RenderSettings::outline)
-      .def_rw("outline_width", &RenderSettings::outline_width)
-      .def_rw("exposure", &RenderSettings::exposure)
-      .def_rw("grid", &RenderSettings::grid)
-      .def_rw("ground_shadow", &RenderSettings::ground_shadow)
-      .def_rw("ground_height", &RenderSettings::ground_height)
-      .def_prop_ro("slice", [](RenderSettings& s) -> SlicePlane& { return s.slice; }, ref)
-      .def_rw("matcap", &RenderSettings::matcap)
-      .def_rw("environment", &RenderSettings::environment)
-      .def_rw("environment_file", &RenderSettings::environment_file)
-      .def_rw("env_intensity", &RenderSettings::env_intensity)
-      .def_rw("env_rotation", &RenderSettings::env_rotation);
+                    [](RenderSettings& s, Style st) { s.apply_style_defaults(st); },
+                    "The look (Style). Setting it resets the toggles the style looks best with: set it first.")
+      .def_rw("theme", &RenderSettings::theme,
+           "Dark or Light background.")
+      .def_rw("wireframe", &RenderSettings::wireframe,
+           "Edges on top of solid shading.")
+      .def_rw("wire_width", &RenderSettings::wire_width,
+           "Width of wires in pixels.")
+      .def_rw("flat_edge_angle", &RenderSettings::flat_edge_angle,
+           "Hide edges between faces closer than this, in degrees: 1 hides the diagonals of flat faces, 0 none.")
+      .def_rw("wire_object_colors", &RenderSettings::wire_object_colors,
+           "Wireframe shading: wires take the objects' colors.")
+      .def_rw("face_opacity", &RenderSettings::face_opacity,
+           "Wireframe shading: a faint fill of the faces, 0..1.")
+      .def_rw("shadows", &RenderSettings::shadows,
+           "Cast shadows.")
+      .def_rw("shadow_strength", &RenderSettings::shadow_strength,
+           "0..1.")
+      .def_rw("sun_dir", &RenderSettings::sun_dir,
+           "Direction toward the sun. EnvironmentPBR uses its environment's.")
+      .def_rw("ssao", &RenderSettings::ssao,
+           "Ambient occlusion.")
+      .def_rw("ao_strength", &RenderSettings::ao_strength,
+           "0..1.")
+      .def_rw("ao_radius", &RenderSettings::ao_radius,
+           "Reach of the ambient occlusion in world units: scale it with the scene.")
+      .def_rw("outline", &RenderSettings::outline,
+           "Outlines (OutlineMode).")
+      .def_rw("outline_width", &RenderSettings::outline_width,
+           "In pixels.")
+      .def_rw("exposure", &RenderSettings::exposure,
+           "Brightness factor.")
+      .def_rw("grid", &RenderSettings::grid,
+           "Draw the ground grid.")
+      .def_rw("ground_shadow", &RenderSettings::ground_shadow,
+           "Shadows on the ground plane.")
+      .def_rw("ground_height", &RenderSettings::ground_height,
+           "z of the ground plane.")
+      .def_prop_ro("slice", [](RenderSettings& s) -> SlicePlane& { return s.slice; }, ref, "The slice plane.")
+      .def_rw("matcap", &RenderSettings::matcap,
+           "Picture used by Style.MatCap.")
+      .def_rw("environment", &RenderSettings::environment,
+           "Lighting of Style.EnvironmentPBR.")
+      .def_rw("environment_file", &RenderSettings::environment_file,
+           "Path of a .hdr panorama that replaces `environment`.")
+      .def_rw("env_intensity", &RenderSettings::env_intensity,
+           "Brightness of the environment.")
+      .def_rw("env_rotation", &RenderSettings::env_rotation,
+           "Turns the environment about z, in degrees.");
 
-  nb::class_<Ray>(m, "Ray").def_ro("origin", &Ray::origin).def_ro("dir", &Ray::dir);
+  nb::class_<Ray>(m, "Ray", "`origin` and unit `dir`, in world coordinates.").def_ro("origin", &Ray::origin).def_ro("dir", &Ray::dir);
 
-  nb::class_<Camera>(m, "Camera")
-      .def_rw("target", &Camera::target)
-      .def_rw("distance", &Camera::distance)
-      .def_rw("yaw", &Camera::yaw)
-      .def_rw("pitch", &Camera::pitch)
-      .def_rw("fov_y", &Camera::fov_y)
-      .def_rw("ortho", &Camera::ortho)
-      .def_prop_ro("eye", &Camera::eye)
-      .def_prop_ro("forward", &Camera::forward)
-      .def_prop_ro("right", &Camera::right)
-      .def_prop_ro("up", &Camera::up)
-      .def("set_view", &Camera::set_view)
+  nb::class_<Camera>(m, "Camera",
+      "The view: a turntable around `target`, z up (Viewer.camera). Angles are in radians.")
+      .def_rw("target", &Camera::target,
+           "World point it looks at and turns around.")
+      .def_rw("distance", &Camera::distance,
+           "From the target to the eye.")
+      .def_rw("yaw", &Camera::yaw,
+           "About +z; -pi/2 looks along +y.")
+      .def_rw("pitch", &Camera::pitch,
+           "Above the ground plane.")
+      .def_rw("fov_y", &Camera::fov_y,
+           "Vertical field of view.")
+      .def_rw("ortho", &Camera::ortho,
+           "Orthographic projection.")
+      .def_prop_ro("eye", &Camera::eye,
+           "World position.")
+      .def_prop_ro("forward", &Camera::forward,
+           "Unit vector from the eye to the target.")
+      .def_prop_ro("right", &Camera::right,
+           "Unit vector.")
+      .def_prop_ro("up", &Camera::up,
+           "Unit vector.")
+      .def("set_view", &Camera::set_view, nb::arg("preset"),
+           "Look along an axis (ViewPreset), orthographic. Animated.")
       .def("update", &Camera::update, nb::arg("dt"), "Advance smooth-view animation (dt >= 1 finishes it).")
-      .def_prop_ro("animating", &Camera::animating)
-      .def("aligned_axis", &Camera::aligned_axis)
+      .def_prop_ro("animating", &Camera::animating,
+           "Whether a smooth view change is under way.")
+      .def("aligned_axis", &Camera::aligned_axis,
+           "The axis it looks exactly along (0 x, 1 y, 2 z), or -1.")
       .def("project", &Camera::project, nb::arg("p"), nb::arg("width"), nb::arg("height"),
            "World point -> (x, y) pixels (origin top-left) and view depth.")
-      .def("ray", &Camera::ray, nb::arg("x"), nb::arg("y"), nb::arg("width"), nb::arg("height"))
+      .def("ray", &Camera::ray, nb::arg("x"), nb::arg("y"), nb::arg("width"), nb::arg("height"),
+           "Ray through pixel (x, y) of a viewport of that size.")
       .def("look_at", [](Camera& c, glm::vec3 eye, glm::vec3 target) {
         glm::vec3 d = target - eye;
         c.target = target;
@@ -512,18 +647,23 @@ NB_MODULE(_rillfacet, m) {
         glm::vec3 f = d / c.distance;
         c.pitch = -std::asin(std::clamp(f.z, -1.0f, 1.0f));
         c.yaw = std::atan2(-f.y, -f.x);
-      });
+      }, nb::arg("eye"), nb::arg("target"), "Look from a world point at another.");
 
-  nb::class_<Selection>(m, "Selection")
-      .def_prop_rw("mode", &Selection::mode, &Selection::set_mode)
+  nb::class_<Selection>(m, "Selection",
+      "Selected elements (Viewer.selection).")
+      .def_prop_rw("mode", &Selection::mode, &Selection::set_mode,
+                    "What a click selects (PickMode). Changing it clears the selection.")
       .def_prop_ro("items", [](const Selection& s) {
         std::vector<std::pair<uint32_t, uint32_t>> out;
         for (const ElementRef& e : s.items()) out.push_back({e.object, e.index});
         return out;
-      })
-      .def("clear", &Selection::clear)
-      .def("set", [](Selection& s, uint32_t object, uint32_t index) { s.set({object, index}); })
-      .def("toggle", [](Selection& s, uint32_t object, uint32_t index) { s.toggle({object, index}); });
+      }, "[(structure id, element index)], the active one last.")
+      .def("clear", &Selection::clear,
+           "Select nothing.")
+      .def("set", [](Selection& s, uint32_t object, uint32_t index) { s.set({object, index}); },
+           nb::arg("object"), nb::arg("index"), "Select one element only.")
+      .def("toggle", [](Selection& s, uint32_t object, uint32_t index) { s.toggle({object, index}); },
+           nb::arg("object"), nb::arg("index"), "Add or remove one element.");
 
   nb::class_<Anchor> anchor(m, "Anchor", "A point that follows moving geometry.");
   nb::enum_<Anchor::Kind>(anchor, "Kind", nb::is_arithmetic())
@@ -533,25 +673,35 @@ NB_MODULE(_rillfacet, m) {
       .value("Point", Anchor::Point)
       .value("Fixed", Anchor::Fixed);
   anchor.def(nb::init<>())
-      .def_rw("kind", &Anchor::kind)
-      .def_rw("object", &Anchor::object)
-      .def_rw("index", &Anchor::index)
-      .def_rw("bary", &Anchor::bary)
-      .def_rw("point", &Anchor::point);
+      .def_rw("kind", &Anchor::kind,
+           "What `index` counts, or Ground / Fixed for a world point.")
+      .def_rw("object", &Anchor::object,
+           "Structure id.")
+      .def_rw("index", &Anchor::index,
+           "Vertex, face or point index.")
+      .def_rw("bary", &Anchor::bary,
+           "Surface: barycentric coordinates in the face.")
+      .def_rw("point", &Anchor::point,
+           "Ground and Fixed: the world position.");
 
-  nb::class_<Measurement>(m, "Measurement")
+  nb::class_<Measurement>(m, "Measurement", "A distance between 2 anchors, or with `angle` the angle at the middle one of 3.")
       .def(nb::init<>())
-      .def_rw("anchors", &Measurement::anchors)
-      .def_rw("angle", &Measurement::angle);
+      .def_rw("anchors", &Measurement::anchors,
+           "2 or 3 Anchor.")
+      .def_rw("angle", &Measurement::angle,
+           "An angle instead of a distance.");
   nb::bind_vector<std::vector<Measurement>>(m, "MeasurementList");
 
-  nb::class_<Hit>(m, "Hit")
-      .def_ro("valid", &Hit::valid)
-      .def_ro("point", &Hit::point)
-      .def_ro("surface", &Hit::surface)
-      .def_prop_ro("kind", [](const Hit& h) { return h.surface.kind; })
-      .def_prop_ro("object", [](const Hit& h) { return h.surface.object; })
-      .def_prop_ro("index", [](const Hit& h) { return h.surface.index; });
+  nb::class_<Hit>(m, "Hit", "What is under a pixel (Viewer.pick). Check `valid` first.")
+      .def_ro("valid", &Hit::valid,
+           "False when nothing is there.")
+      .def_ro("point", &Hit::point,
+           "World position.")
+      .def_ro("surface", &Hit::surface,
+           "The hit as an Anchor, which follows moving geometry.")
+      .def_prop_ro("kind", [](const Hit& h) { return h.surface.kind; }, "Kind of anchor.")
+      .def_prop_ro("object", [](const Hit& h) { return h.surface.object; }, "Structure id.")
+      .def_prop_ro("index", [](const Hit& h) { return h.surface.index; }, "Face or point index.");
 
   nb::class_<Drag> drag(m, "Drag", "Ctrl+LMB drag state (Viewer.drag). Started and Released last one frame.");
   nb::enum_<Drag::Phase>(drag, "Phase", nb::is_arithmetic())
@@ -559,7 +709,8 @@ NB_MODULE(_rillfacet, m) {
       .value("Started", Drag::Started)
       .value("Held", Drag::Held)
       .value("Released", Drag::Released);
-  drag.def_ro("phase", &Drag::phase)
+  drag.def_ro("phase", &Drag::phase,
+           "Idle, Started, Held or Released.")
       .def_prop_ro("active", &Drag::active, "Started or Held.")
       .def_ro("object", &Drag::object, "Structure id.")
       .def_ro("element", &Drag::element, "Face (meshes), tet cell (volumes), edge (curves) or point.")
@@ -575,11 +726,14 @@ NB_MODULE(_rillfacet, m) {
       .def_ro("target", &Drag::target, "Cursor on the plane through grab_point facing the camera.")
       .def_ro("normal", &Drag::normal, "That plane's normal.");
 
-  nb::class_<Overlay>(m, "Overlay")
+  nb::class_<Overlay>(m, "Overlay",
+      "Lines, dots and text at world points (Viewer.overlay). Cleared every frame: draw from the callback.")
       .def("line", &Overlay::line, nb::arg("a"), nb::arg("b"), nb::arg("color") = glm::vec4(1.0f),
-           nb::arg("width_px") = 2.0f, nb::arg("hidden_alpha") = 0.35f, nb::arg("border") = glm::vec4(0.0f))
+           nb::arg("width_px") = 2.0f, nb::arg("hidden_alpha") = 0.35f, nb::arg("border") = glm::vec4(0.0f),
+           "A line of constant pixel width. `hidden_alpha`: its opacity behind geometry. `border`: rgb + width in pixels.")
       .def("dot", &Overlay::dot, nb::arg("p"), nb::arg("color") = glm::vec4(1.0f), nb::arg("diameter_px") = 8.0f,
-           nb::arg("hidden_alpha") = 0.35f, nb::arg("border") = glm::vec4(0.0f, 0.0f, 0.0f, 1.5f))
+           nb::arg("hidden_alpha") = 0.35f, nb::arg("border") = glm::vec4(0.0f, 0.0f, 0.0f, 1.5f),
+           "A dot of constant pixel size.")
       .def("text", [](Overlay& o, const std::string& text, glm::vec3 anchor, float size_px, glm::vec4 color,
                       glm::vec2 align, glm::vec2 offset, float hidden_alpha, glm::vec4 halo, float halo_px,
                       bool ignore_depth, float world_height, float min_px) {
@@ -605,7 +759,13 @@ NB_MODULE(_rillfacet, m) {
            "units (shrinks with distance; skipped below min_px); otherwise size_px pixels tall.");
 
   // ---- Viewer ----
-  nb::class_<Viewer>(m, "Viewer")
+  nb::class_<Viewer>(m, "Viewer",
+      "A window with a 3D scene, or an offscreen renderer.\n\n"
+      "Fill `scene`, register a callback and call run(); or call frame() from your own loop. With\n"
+      "`headless=True` there is no window: draw with frame() and save with screenshot(). `width` and\n"
+      "`height` are in pixels. Raises RuntimeError without a usable GPU driver or display.\n\n"
+      "frame() and run() release the GIL except inside the callback. Change structures only from the\n"
+      "callback or from the thread that calls frame().")
       .def("__init__", [](Viewer* self, const std::string& title, int width, int height, bool headless, bool vsync,
                           float max_fps) {
              ViewerOptions o;
@@ -623,12 +783,12 @@ NB_MODULE(_rillfacet, m) {
            },
            nb::arg("title") = "rillfacet", nb::arg("width") = 1600, nb::arg("height") = 960,
            nb::arg("headless") = false, nb::arg("vsync") = true, nb::arg("max_fps") = 0.0f)
-      .def_prop_ro("scene", &Viewer::scene, ref)
-      .def_prop_ro("camera", &Viewer::camera, ref)
-      .def_prop_ro("settings", &Viewer::settings, ref)
-      .def_prop_ro("selection", &Viewer::selection, ref)
-      .def_prop_ro("overlay", &Viewer::overlay, ref)
-      .def_prop_ro("measurements", &Viewer::measurements, ref)
+      .def_prop_ro("scene", &Viewer::scene, ref, "The structures to draw.")
+      .def_prop_ro("camera", &Viewer::camera, ref, "The view.")
+      .def_prop_ro("settings", &Viewer::settings, ref, "How it is drawn.")
+      .def_prop_ro("selection", &Viewer::selection, ref, "What is selected.")
+      .def_prop_ro("overlay", &Viewer::overlay, ref, "Per-frame lines, dots and text.")
+      .def_prop_ro("measurements", &Viewer::measurements, ref, "Distances and angles shown, as made with M.")
       .def("set_callback", [](Viewer& v, nb::object fn) {
         if (fn.is_none()) {
           v.set_callback(nullptr);
@@ -649,7 +809,9 @@ NB_MODULE(_rillfacet, m) {
             g_callback_error = std::make_unique<nb::python_error>(std::move(e));
           }
         });
-      }, nb::arg("fn").none())
+      }, nb::arg("fn").none(),
+         "Call `fn()` every frame before the scene is drawn: step a simulation, update structures, draw imgui windows.\n"
+         "An exception in it is raised from frame() or run(). None removes it.")
       // The frame runs with the GIL RELEASED, except inside the callback:
       // rendering, the vsync wait and event polling never block other Python
       // threads (stock polyscope held the GIL for the whole frame, starving
@@ -685,19 +847,30 @@ NB_MODULE(_rillfacet, m) {
                     "> 0: frame() sleeps (GIL released) to stay under this rate; 0 = no cap.")
       .def("image_texture", &Viewer::image_texture, nb::arg("name"),
            "ImGui texture id of a scene image for imgui.Image (0 when there is none).")
-      .def("screenshot", &Viewer::screenshot)
-      .def("request_screenshot", &Viewer::request_screenshot, nb::arg("path"), nb::arg("with_ui") = false)
+      .def("screenshot", &Viewer::screenshot, nb::arg("path"),
+           "Save the last frame as a PNG, UI included unless it is hidden (set_ui_visible). Call frame() first.\n"
+           "Returns whether it was written.")
+      .def("request_screenshot", &Viewer::request_screenshot, nb::arg("path"), nb::arg("with_ui") = false,
+           "Save the next frame as a PNG.")
       .def("start_recording", &Viewer::start_recording, nb::arg("path"), nb::arg("fps") = 30,
-           nb::arg("with_ui") = false)
-      .def("stop_recording", &Viewer::stop_recording)
-      .def_prop_ro("recording", &Viewer::recording)
-      .def("set_ui_visible", &Viewer::set_ui_visible)
-      .def("frame_all", &Viewer::frame_all, nb::arg("animate") = true)
-      .def("frame_selection", &Viewer::frame_selection)
+           nb::arg("with_ui") = false,
+           "Record every following frame() to an .mp4 (H.264, needs ffmpeg on the PATH; numbered PNGs without it).\n"
+           "One frame() is one video frame, however long it takes. Returns whether it started.")
+      .def("stop_recording", &Viewer::stop_recording,
+           "Finish the video file.")
+      .def_prop_ro("recording", &Viewer::recording,
+           "Whether a video is being recorded.")
+      .def("set_ui_visible", &Viewer::set_ui_visible, nb::arg("visible"),
+           "Show or hide the panels, gizmo and HUD.")
+      .def("frame_all", &Viewer::frame_all, nb::arg("animate") = true, "Move the camera to show everything.")
+      .def("frame_selection", &Viewer::frame_selection,
+           "Move the camera to the selection.")
       .def_prop_ro("mouse_ray", &Viewer::mouse_ray, "View ray under the cursor.")
       .def_prop_ro("mouse", &Viewer::mouse, "Cursor position in pixels (origin top-left).")
-      .def_prop_ro("viewport", &Viewer::viewport)
-      .def("pick", &Viewer::pick)
+      .def_prop_ro("viewport", &Viewer::viewport,
+           "(width, height) in pixels.")
+      .def("pick", &Viewer::pick, nb::arg("x"), nb::arg("y"),
+           "What the last frame shows at pixel (x, y), as a Hit with the exact point.")
       .def_prop_rw("drag_enabled", &Viewer::drag_enabled, &Viewer::set_drag_enabled,
                     "Ctrl+LMB grabs elements of draggable structures; read the state from `drag`.")
       .def_prop_ro("drag", &Viewer::drag, ref, "Ctrl+LMB drag state (live).")
@@ -706,7 +879,8 @@ NB_MODULE(_rillfacet, m) {
       .def("drag_to", &Viewer::drag_to, nb::arg("x"), nb::arg("y"), "Move the drag target to pixel (x, y).")
       .def("end_drag", &Viewer::end_drag, "Release: Released, then Idle.")
       .def("cancel_drag", &Viewer::cancel_drag, "Idle at once, no Released (e.g. the scene was rebuilt).")
-      .def_prop_ro("frame_seconds", &Viewer::frame_seconds)
+      .def_prop_ro("frame_seconds", &Viewer::frame_seconds,
+           "Duration of the last frame in seconds.")
       .def_prop_ro("ui_scale", &Viewer::ui_scale, "Desktop UI scale (2 at 200%) for hard-coded imgui sizes.")
       .def_prop_ro("view_area", &Viewer::view_area,
                    "(min x, min y, max x, max y) of the window area not covered by docked panels.");

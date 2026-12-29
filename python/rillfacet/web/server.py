@@ -1,15 +1,14 @@
 """The rillfacet web viewer server: serves the browser client and streams
 scenes to it over a WebSocket, from inside a running process (a training
-loop), without slowing it down.
+loop), without slowing it down::
 
-    server = VizServer(port=8080, name="oven grasp")      # thread, starts now
+    server = VizServer(port=8080, name="my run")          # thread, starts now
     stream = StreamBackend(server.stream("live"))
     scene = Scene(stream)                                 # rillfacet.scene_api
-    viz = OvenSceneViz(scene, task)
-    ...
+    robots = scene.rigid_mesh(...)
     # in the training loop, once per step:
     if stream.wanted():            # a browser is connected and ready for more
-        viz.update()
+        robots.set_poses(poses)
         stream.commit(scene, time=step)
 
 One port serves both the client (plain HTTP GET, the built bundle in

@@ -443,9 +443,11 @@ class RigidMesh(_Object):
 
     @property
     def num_segments(self) -> int:
+        """``instances * num_bodies``."""
         return self.instances * self.num_bodies
 
     def segment_names(self) -> list:
+        """Name of every segment."""
         if self.instances == 1:
             return list(self.body_names)
         return [f"{k}/{n}" for k in self.instance_names
@@ -462,6 +464,7 @@ class RigidMesh(_Object):
         self._changed("poses")
 
     def set_segment_color(self, segment: int, rgb) -> None:
+        """Color of one segment (sRGB); ``segment = instance * B + body``."""
         self.segment_colors[int(segment)] = _rgb(rgb)
         self._changed("colors")
 
@@ -472,6 +475,7 @@ class RigidMesh(_Object):
         self._changed("colors")
 
     def set_segment_visible(self, segment: int, on: bool) -> None:
+        """Show or hide one segment."""
         self.segment_visible[int(segment)] = bool(on)
         self._changed("visibility")
 
@@ -693,6 +697,7 @@ class _Deforming(_Object):
             self._changed("values")
 
     def set_values(self, values) -> None:
+        """New ``values`` ``[instances, M]`` for the quantity, vertices unchanged."""
         self.values = self._values(values)
         self._changed("values")
 
@@ -807,6 +812,8 @@ class Boxes(_Object):
         self.colors = None if colors is None else _host(colors).reshape(-1, 3)
 
     def set_boxes(self, lo, hi, colors=None) -> None:
+        """New corners ``[n, 3]``. Their number may change, except in a
+        recording."""
         self._set(lo, hi, colors)
         self._changed("boxes")
 
@@ -831,6 +838,9 @@ class Points(_Object):
         self.radii = self.values = None
 
     def set_points(self, points, radii=None, values=None) -> None:
+        """New ``points`` ``[n, 3]`` with their ``radii`` and ``values``
+        ``[n]``. NaN points are not drawn. Their number may change, except
+        in a recording."""
         p = _host(points).reshape(-1, 3)
         if values is not None:
             if self.quantity is None:
@@ -863,6 +873,8 @@ class Polyline(_Object):
         self.closed = bool(closed)
 
     def set_points(self, points) -> None:
+        """New ``points`` ``[n, 3]``. Their number may change, except in a
+        recording: there, repeat the last point of a path that grows."""
         self.points = _host(points).reshape(-1, 3)
         self._changed("points")
 
@@ -898,10 +910,13 @@ class Labels(_Object):
         self.world_height, self.size_px = float(world_height), float(size_px)
 
     def set_values(self, values) -> None:
+        """New numbers ``[n]``, shown through ``fmt``."""
         self.values = _host(values).reshape(-1)
         self._changed("values")
 
     def set_texts(self, texts) -> None:
+        """New fixed texts, one per anchor. Recordings keep the first ones: use
+        values for text that changes."""
         self.texts = [str(t) for t in texts]
         self._changed("texts")
 
@@ -946,6 +961,7 @@ class Light(_Object):
         self.envmap = envmap
 
     def set(self, *, intensity=None, color=None, direction=None) -> None:
+        """Change some of the light's values."""
         if intensity is not None:
             self.intensity = float(intensity)
         if color is not None:
@@ -1044,6 +1060,7 @@ class Images(_Object):
         return (self.instances, len(self.views), self.height, self.width, 3)
 
     def set_images(self, images) -> None:
+        """New pixels, uint8 of :attr:`shape`."""
         if tuple(images.shape) != self.shape:
             raise ValueError(f"Images {self.name!r}: expected {self.shape}, "
                              f"got {tuple(images.shape)}")
@@ -1244,7 +1261,18 @@ class Backend:
 
 
 class Scene:
-    """Named scene objects, mirrored to every attached backend."""
+    """What to show: named objects, mirrored to every attached backend.
+
+    Add objects with the methods below, keep the handles they return, and call
+    the handles' setters every frame. Backends are passed here or attached
+    later: :class:`NativeBackend` (a window or offscreen pictures),
+    :class:`rillfacet.web.server.StreamBackend` (a browser, live),
+    :class:`rillfacet.web.record.Recorder` (recordings, web pages) and the
+    camera renderers of :mod:`rillfacet.render`. A scene without a backend is
+    fine too: :func:`rillfacet.web.clip.write_html` takes it as it is.
+
+    Units are up to you (labels say meters), z is up. Adding a name again
+    replaces the object."""
 
     def __init__(self, *backends: Backend):
         self.backends = list(backends)
@@ -1300,17 +1328,23 @@ class Scene:
             b.update(obj, what)
 
     def remove(self, name: str) -> None:
+        """Remove an object from every backend."""
         if self.objects.pop(name, None) is not None:
             for b in self.backends:
                 b.remove(name)
 
     def rigid_mesh(self, name, local_vertices, vertex_body, triangles,
                    body_triangle_offsets, **kw) -> RigidMesh:
+        """Bodies that only translate and rotate, e.g. a robot: geometry once,
+        then :meth:`RigidMesh.set_poses` every frame.
+        :func:`rillfacet.assets.merge_bodies` makes these arguments from one
+        mesh per body. ``kw``: see :class:`RigidMesh`."""
         return self._add(RigidMesh(self, name, local_vertices, vertex_body,
                                    triangles, body_triangle_offsets, **kw))
 
     def boxes(self, name, lo, hi, color=(0.8, 0.8, 0.8),
               colors=None) -> Boxes:
+        """Axis-aligned boxes between corners ``lo`` and ``hi`` ``[n, 3]``."""
         return self._add(Boxes(self, name, lo, hi, color, colors))
 
     def deformable_mesh(self, name, vertices, triangles,
@@ -1338,25 +1372,33 @@ class Scene:
         return self._add(Curves(self, name, vertices, edges, **kw))
 
     def points(self, name, points, color, radius, quantity=None) -> Points:
+        """Spheres at ``points`` ``[n, 3]``."""
         return self._add(Points(self, name, points, color, radius, quantity))
 
     def polyline(self, name, points, color, radius,
                  closed=False) -> Polyline:
+        """A tube through ``points`` ``[n, 3]``: a path, a trail, an axis."""
         return self._add(Polyline(self, name, points, color, radius, closed))
 
     def labels(self, name, anchors, **kw) -> Labels:
+        """Text at world ``anchors`` ``[n, 3]``: ``texts=[...]``, or ``fmt=`` and
+        :meth:`Labels.set_values` for numbers. ``kw``: see :class:`Labels`."""
         return self._add(Labels(self, name, anchors, **kw))
 
     def light(self, name, type="directional", **kw) -> Light:
+        """A light for camera renderers; viewers ignore it."""
         return self._add(Light(self, name, type, **kw))
 
     def background(self, name, images, **kw) -> Background:
+        """Panoramas that cameras see behind the scene, one per instance."""
         return self._add(Background(self, name, images, **kw))
 
     def camera_sensor(self, name, width, height, K, **kw) -> CameraSensor:
+        """A camera per instance for the renderers of :mod:`rillfacet.render`."""
         return self._add(CameraSensor(self, name, width, height, K, **kw))
 
     def images(self, name, instances, views, height, width) -> Images:
+        """Pictures the web viewer shows in its cameras panel."""
         return self._add(Images(self, name, instances, views, height, width))
 
     # -- per frame ----------------------------------------------------------
@@ -1372,6 +1414,7 @@ class Scene:
             b.set_channels(changed)
 
     def look_at(self, eye, target) -> None:
+        """Where viewers start: from world point ``eye`` toward ``target``."""
         self.camera = (tuple(map(float, eye)), tuple(map(float, target)))
         for b in self.backends:
             b.look_at(*self.camera)
