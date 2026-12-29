@@ -1,126 +1,131 @@
-# rillfacet
-
-**A fast 3D viewer for simulations.** Feed it plain arrays; get an interactive scene in a native window or in your browser.
-
 <p align="center">
-  <img src="https://media.githubusercontent.com/media/kennychufk/public-assets/main/rillfacet/hero.png" alt="rillfacet showcase scene" width="800">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/kennychufk/public-assets/main/rillfacet/logo/rillfacet-lockup-on-dark.svg">
+    <img src="https://raw.githubusercontent.com/kennychufk/public-assets/main/rillfacet/logo/rillfacet-lockup.svg" alt="rillfacet" width="420">
+  </picture>
 </p>
 
-- **Simple.** Meshes, points, curves, volumes and arrows, colored by any quantity you attach.
-- **Fast.** WebGPU rendering with soft shadows, ambient occlusion and transparency.
-- **Everywhere.** Python, C++, and a browser client that streams from a running process.
-- **Independent.** It never depends on a simulator. NumPy and torch tensors (CUDA too) just work.
+<p align="center"><b>See your simulation.</b><br>Arrays in; interactive 3D out: a web page, a window, a video, or camera images.</p>
 
-*The name:* a **rill** is a small stream, like the stream of poses and meshes flowing from your simulator. A **facet** is one flat face of a mesh, or the flat near and far planes that bound what a camera sees.
+<p align="center">
+  <a href="https://pypi.org/project/rillfacet/"><img src="https://img.shields.io/pypi/v/rillfacet?color=2a6fbb" alt="PyPI version"></a>
+  <a href="https://pypi.org/project/rillfacet/"><img src="https://img.shields.io/pypi/pyversions/rillfacet?logo=python&logoColor=white" alt="Python versions"></a>
+  <a href="https://github.com/kennychufk/rillfacet/actions/workflows/wheels.yml"><img src="https://img.shields.io/github/actions/workflow/status/kennychufk/rillfacet/wheels.yml?branch=master&label=wheels" alt="Build status"></a>
+  <a href="https://kennychufk.github.io/rillfacet/"><img src="https://img.shields.io/badge/docs-with%203D%20views-e8833a" alt="Documentation"></a>
+  <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-555" alt="Linux, macOS, Windows">
+  <img src="https://img.shields.io/badge/WebGPU-005A9C?logo=webgpu&logoColor=white" alt="WebGPU">
+  <a href="https://github.com/kennychufk/rillfacet/blob/master/LICENSE"><img src="https://img.shields.io/pypi/l/rillfacet?color=555" alt="License: GPL-3.0-or-later"></a>
+</p>
 
-## Python
+<p align="center">
+  <a href="https://kennychufk.github.io/rillfacet/examples/index.html"><img src="https://media.githubusercontent.com/media/kennychufk/public-assets/main/rillfacet/docs/hero.webp" alt="Six animated scenes: a robot arm, a batch of cart-poles, cloth falling on a ball, a twisting beam, swinging ropes and a particle stream" width="880"></a>
+</p>
+
+<p align="center"><a href="https://kennychufk.github.io/rillfacet/examples/index.html"><b>Turn these around in 3D →</b></a></p>
 
 ```bash
 pip install rillfacet
 ```
 
-Start with [examples/hello.py](examples/hello.py): a rippling sheet colored by height, in about 50 lines with no simulator.
+## One file that anyone can open
 
-<p align="center">
-  <img src="https://media.githubusercontent.com/media/kennychufk/public-assets/main/rillfacet/hello.gif" alt="A rippling sheet colored by height" width="560">
-</p>
+```python
+from rillfacet.scene_api import Quantity, Scene
+from rillfacet.web.clip import write_html
 
-Plugging in your own simulator looks like this:
+scene = Scene()
+part = scene.deformable_mesh("part", vertices, triangles, quantity=Quantity("error", unit="mm"))
+part.set_values(error)
+write_html("part.html", scene, title="Fit error")
+```
+
+`part.html` has the 3D viewer inside. Double-click it, mail it, attach it to an
+issue: it needs no server, no network and no install. Record a simulation, and the
+same call gives a page [with a timeline](https://kennychufk.github.io/rillfacet/guides/share.html).
+
+## What it does
+
+- **Draws what simulators make**: rigid bodies, cloth, soft bodies, ropes,
+  particles, labels, and any quantity as color, for one system or thousands of
+  copies.
+- **Goes where you need it**: a
+  [web page](https://kennychufk.github.io/rillfacet/guides/share.html), a
+  [live view](https://kennychufk.github.io/rillfacet/guides/web.html) of a running
+  program, a [native window](https://kennychufk.github.io/rillfacet/guides/viewer.html)
+  with your own sliders, a picture or a video without any window.
+- **Lets you look closer**: slice solids open, select faces, measure, drag. The
+  controls follow Blender.
+- **Renders cameras** for vision policies and synthetic data: color, depth and
+  labels, with real lens distortion, sensor noise and random materials. [4,096
+  environments at 640 x 384 take about 0.1 s](https://kennychufk.github.io/rillfacet/guides/cameras.html)
+  on an RTX 5070 Ti.
+- **Depends on no simulator.** NumPy arrays, lists and torch tensors (CUDA too).
+
+<table>
+  <tr>
+    <td width="33%" align="center"><a href="https://kennychufk.github.io/rillfacet/examples/native.html#slice"><img src="https://media.githubusercontent.com/media/kennychufk/public-assets/main/rillfacet/docs/slice.webp" alt="Two hot rods inside a sliced block"></a><br>Look inside a solid</td>
+    <td width="33%" align="center"><a href="https://kennychufk.github.io/rillfacet/examples/native.html#arrows"><img src="https://media.githubusercontent.com/media/kennychufk/public-assets/main/rillfacet/docs/arrows.webp" alt="Arrows around a magnet"></a><br>Show a vector field</td>
+    <td width="33%" align="center"><a href="https://kennychufk.github.io/rillfacet/examples/scenes.html#compare"><img src="https://media.githubusercontent.com/media/kennychufk/public-assets/main/rillfacet/docs/compare.webp" alt="A solid brick and its see-through reference drift apart"></a><br>Compare expected with actual</td>
+  </tr>
+  <tr>
+    <td width="33%" align="center"><a href="https://kennychufk.github.io/rillfacet/examples/native.html#panel"><img src="https://media.githubusercontent.com/media/kennychufk/public-assets/main/rillfacet/docs/panel.webp" alt="A spring with sliders and a plot"></a><br>Build a tool</td>
+    <td width="33%" align="center"><a href="https://kennychufk.github.io/rillfacet/examples/native.html#live"><img src="https://media.githubusercontent.com/media/kennychufk/public-assets/main/rillfacet/docs/live.webp" alt="The browser client"></a><br>Watch a run in the browser</td>
+    <td width="33%" align="center"><a href="https://kennychufk.github.io/rillfacet/examples/native.html#cameras"><img src="https://media.githubusercontent.com/media/kennychufk/public-assets/main/rillfacet/docs/cameras.webp" alt="Color, depth and label images"></a><br>Render what cameras see</td>
+  </tr>
+</table>
+
+## For coding agents
+
+Agents often need to *show* a result. The package has what they need to know:
+which call makes which output, recipes, and what usually goes wrong. Add one line to
+your project's `CLAUDE.md` or `AGENTS.md`:
+
+```markdown
+To visualize 3D data or simulation results, use rillfacet: read `python -m rillfacet.guide` first.
+```
+
+`python -m rillfacet.examples` lists sixteen short scripts to copy from. Agents that
+browse can read [llms.txt](https://kennychufk.github.io/rillfacet/llms.txt).
+
+## A window of your own
 
 ```python
 import rillfacet as viz
 
-v = viz.Viewer()
-cloth = v.scene.add_mesh("cloth")
-cloth.set_geometry(verts, tris)
-cloth.add_scalar("speed", viz.ElementKind.Vertex, speed)
-cloth.color_source = viz.ColorSource.Quantity
-cloth.color_quantity = "speed"
-cloth.colormap = "viridis"
+viewer = viz.Viewer()
+cloth = viewer.scene.add_mesh("cloth")
+cloth.set_geometry(vertices, triangles)
 
-def callback():              # runs every frame
-    sim.step()
-    cloth.set_positions(sim.positions)
+def callback():                          # every frame
+    simulator.step()
+    cloth.set_positions(simulator.positions)
 
-v.set_callback(callback)
-v.run()
+viewer.set_callback(callback)
+viewer.run()
 ```
 
-<p align="center">
-  <img src="https://media.githubusercontent.com/media/kennychufk/public-assets/main/rillfacet/python-cloth.gif" alt="Cloth in the wind" width="560">
-</p>
-
-Use `Viewer(headless=True)` to render offscreen, for screenshots and CI. Your own panels use the familiar `imgui` API.
-
-## Look closer
-
-Switch styles and themes, see through to the wireframe, or slice a volume open to inspect what is inside.
-
-Select vertices, edges, faces or bodies. Measure distances and angles. Drag objects with the mouse. Controls follow Blender.
-
-## C++
-
-Link the static library and use the same scene API. The bundled demo needs no simulator:
-
-```bash
-./build/showcase
-```
-
-## In the browser
-
-Stream a live run, or replay saved ones, in any modern browser. With WebGPU it renders the same shaders as the native window; without, it falls back to WebGL2 and looks the same.
-
-```python
-from rillfacet.scene_api import Scene
-from rillfacet.web.server import StreamBackend, VizServer
-
-server = VizServer("0.0.0.0", 8080)
-backend = StreamBackend(server.stream("live"))
-scene = Scene(backend)
-
-if backend.wanted():             # a browser is watching
-    backend.commit(scene, time=step)
-```
-
-Open `http://<host>:8080/`. It suits physical simulation and reinforcement learning alike; the clip below shows robots from a training run.
-
-<p align="center">
-  <img src="https://media.githubusercontent.com/media/kennychufk/public-assets/main/rillfacet/web.gif" alt="Robots from a training run in the browser" width="640">
-</p>
-
-### In a page
-
-Put a recorded simulation in your docs as a small 3D viewer instead of a video. It needs only WebGL2 and no server; readers drag to look around.
-
-```python
-from rillfacet.web.clip import write_clip
-
-write_clip("slide.rfclip", recorder.finish(), tick_seconds=dt)   # a rillfacet.web.record.Recorder
-```
-
-```html
-<rillfacet-clip src="slide.rfclip"></rillfacet-clip>
-<script type="module" src="rillfacet/rillfacet-embed.js"></script>
-```
-
-The script is in the directory `rillfacet.web.clip.embed_dir()`; see [docs/REFERENCE.md](docs/REFERENCE.md).
+`Viewer(headless=True)` draws the same offscreen. The C++ library has [the same
+classes](https://kennychufk.github.io/rillfacet/start/cpp.html).
 
 ## Requirements
 
-- Linux x86-64 and Python 3.10 or newer.
-- A Vulkan driver (your GPU's, or Mesa's software one).
-- Optional: `ffmpeg` to record `.mp4` video.
+- Python 3.10 or newer on Linux (x86-64), macOS 12+ (Apple silicon) or Windows 10+
+  (x64).
+- Web pages and streaming need nothing else. Native windows, pictures and videos need a
+  graphics driver: on Linux Vulkan, for which Mesa's software driver will do.
+- `ffmpeg` for `.mp4` files.
 
-## Build from source
+To build it yourself, see [Build from
+source](https://kennychufk.github.io/rillfacet/start/build.html). To change it, see
+[AGENTS.md](https://github.com/kennychufk/rillfacet/blob/master/AGENTS.md) and
+[STYLE.md](https://github.com/kennychufk/rillfacet/blob/master/STYLE.md).
 
-```bash
-./scripts/build_dawn.sh                      # once, about 10 minutes
-cmake -S . -B build -G Ninja && cmake --build build
-pip install .                                # the Python wheel
-```
-
-You need GCC 13 or newer (or Clang), CMake 3.24 or newer, Ninja and git; `pip install .` also needs Node.js 20.19+ or 22.12+ (npm builds the web client into the wheel). Full details, the complete API notes and the controls table are in [docs/REFERENCE.md](docs/REFERENCE.md).
+*The name:* a **rill** is a small stream, like the stream of poses and meshes
+flowing from a simulator. A **facet** is one flat face of a mesh.
 
 ## License
 
-GPL-3.0-or-later (`LICENSE`). The Blender Cycles backend (`rillfacet.render.cycles`, `pip install rillfacet[cycles]`) imports Blender's `bpy`, which is GPL-3.0-or-later, and is why rillfacet is copyleft. Releases up to 0.1.4 were MIT. Wheels also bundle Dawn, GLFW, Dear ImGui, ImPlot, nanobind and fonts under their own licenses; see `THIRD_PARTY_LICENSES.txt`.
+GPL-3.0-or-later; versions up to 0.1.4 were MIT. The optional Cycles renderer uses
+Blender's `bpy`, which is GPL-3.0-or-later too. Wheels also contain Dawn, GLFW, Dear
+ImGui, ImPlot, nanobind and fonts under their own licenses, listed in
+[THIRD_PARTY_LICENSES.txt](https://github.com/kennychufk/rillfacet/blob/master/THIRD_PARTY_LICENSES.txt).

@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 330" font-family="Inter, system-ui, sans-serif" font-size="15">
+<title>Your arrays go into a Scene. Its backends turn it into a window or pictures, a live page in the browser, a recording that becomes a web page or a replay, or camera images.</title>
+<style>
+.box{fill:#f3f6fa;stroke:#8a98ab;stroke-width:1.4}.main{fill:#2a6fbb;stroke:none}.t{fill:#1f2937}.s{fill:#5b6675;font-size:13px}.w{fill:#fff}.ws{fill:#dbe8f7;font-size:13px}.l{stroke:#8a98ab;stroke-width:1.6;fill:none;marker-end:url(#a)}
+@media (prefers-color-scheme: dark){.box{fill:#262a31;stroke:#5d6878}.t{fill:#e5e9f0}.s{fill:#a3adba}.l{stroke:#7b8797}}
+</style>
+<defs><marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 8 4 0 8z" fill="#8a98ab"/></marker></defs>
+<rect class="box" x="10" y="125" width="150" height="80" rx="10"/><text class="t" x="85" y="160" text-anchor="middle">your arrays</text><text class="s" x="85" y="182" text-anchor="middle">numpy, torch</text>
+<rect class="main" x="220" y="115" width="150" height="100" rx="10"/><text class="w" x="295" y="158" text-anchor="middle" font-weight="600">Scene</text><text class="ws" x="295" y="181" text-anchor="middle">objects and poses</text>
+<g><rect class="box" x="440" y="10" width="170" height="62" rx="10"/><text class="t" x="525" y="36" text-anchor="middle">NativeBackend</text><text class="s" x="525" y="57" text-anchor="middle">draws in a Viewer</text>
+<rect class="box" x="440" y="92" width="170" height="62" rx="10"/><text class="t" x="525" y="118" text-anchor="middle">StreamBackend</text><text class="s" x="525" y="139" text-anchor="middle">serves a VizServer</text>
+<rect class="box" x="440" y="174" width="170" height="62" rx="10"/><text class="t" x="525" y="200" text-anchor="middle">Recorder</text><text class="s" x="525" y="221" text-anchor="middle">keeps every update</text>
+<rect class="box" x="440" y="256" width="170" height="62" rx="10"/><text class="t" x="525" y="282" text-anchor="middle">RasterRenderer, ...</text><text class="s" x="525" y="303" text-anchor="middle">renders its cameras</text></g>
+<path class="l" d="M160 165h56"/><path class="l" d="M370 150C405 130 400 41 436 41"/><path class="l" d="M370 160C400 155 405 123 436 123"/><path class="l" d="M370 170C400 175 405 205 436 205"/><path class="l" d="M370 180C405 200 400 287 436 287"/>
+<path class="l" d="M610 41h46"/><path class="l" d="M610 123h46"/><path class="l" d="M610 205h46"/><path class="l" d="M610 287h46"/>
+<g><text class="t" x="668" y="38">a window</text><text class="s" x="668" y="57">.png, .mp4</text><text class="t" x="668" y="120">a live page</text><text class="s" x="668" y="139">in the browser</text><text class="t" x="668" y="202">.html, .rfclip</text><text class="s" x="668" y="221">or a saved replay</text><text class="t" x="668" y="284">camera images</text><text class="s" x="668" y="303">color, depth, labels</text></g>
+</svg>

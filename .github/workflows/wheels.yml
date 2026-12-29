@@ -6,6 +6,9 @@
 #   - tag v*, or "Run workflow" by hand: also upload to TestPyPI
 #   - tag v* only: then upload to PyPI, after TestPyPI succeeded, and create a
 #     GitHub release for the tag with the same wheels
+#   - every push / PR: build the docs with the Linux wheel; tag v* or by hand:
+#     also publish them to GitHub Pages (Settings > Pages > Source: GitHub
+#     Actions; the environment github-pages must allow tags v*)
 # Both indexes use trusted publishing (no token): this repository, the workflow
 # file (wheels.yml) and the environment (testpypi / pypi) are registered as a
 # publisher at https://test.pypi.org/manage/account/publishing/ and
@@ -46,6 +49,42 @@ jobs:
           name: wheels-linux
           path: dist/*.whl
           if-no-files-found: error
+
+  docs:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheels-linux
+          path: dist
+      - name: Install the wheel, Sphinx and doxygen
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends doxygen
+          pip install "$(ls dist/*cp312*.whl)[docs]"
+      - name: Build the docs
+        run: sphinx-build -W --keep-going docs docs/_build/html
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs/_build/html
+
+  publish-docs:
+    needs: docs
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    permissions:
+      pages: write
+      id-token: write
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v4
 
   build-macos:
     runs-on: macos-15

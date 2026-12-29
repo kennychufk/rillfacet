@@ -1,7 +1,7 @@
 third_party/
 build*/
 *.png
-!docs/**/*.png
+docs/_build/
 imgui.ini
 .cache/
 compile_commands.json

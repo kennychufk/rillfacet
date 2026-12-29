@@ -1,0 +1,10 @@
+/* Pictures, videos and 3D clips (docs/_ext/media.py). */
+.media { margin: 1.25rem 0; }
+.media rillfacet-clip, .media img, .media video { display: block; width: 100%; border-radius: 6px; }
+.media video { background: #1d1e21; }
+.media-caption { margin-top: 0.4rem; font-size: 0.875rem; color: var(--color-foreground-secondary); }
+.media-caption p { margin: 0; }
+/* The logo is wide: give it the sidebar's width. */
+.sidebar-logo { max-width: 85%; }
+/* Pictures on the gallery's cards share one shape. */
+.sd-card-img-top { aspect-ratio: 16 / 9; object-fit: cover; }
