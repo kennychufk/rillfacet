@@ -3,7 +3,7 @@ description: A 3D viewer for simulations. Give it arrays, get an interactive pag
 order: 0
 ---
 
-# See your simulation
+# A 3D viewer for simulations
 
 ```{clip} cloth
 :alt: A square cloth falls onto a ball and drapes over it, colored by its speed.

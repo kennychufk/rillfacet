@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-<p align="center"><b>See your simulation.</b><br>Arrays in; interactive 3D out: a web page, a window, a video, or camera images.</p>
+<p align="center">A 3D viewer for simulations, native and in the browser.</p>
 
 <p align="center">
   <a href="https://pypi.org/project/rillfacet/"><img src="https://img.shields.io/pypi/v/rillfacet?color=2a6fbb" alt="PyPI version"></a>
@@ -26,22 +26,6 @@
 ```bash
 pip install rillfacet
 ```
-
-## One file that anyone can open
-
-```python
-from rillfacet.scene_api import Quantity, Scene
-from rillfacet.web.clip import write_html
-
-scene = Scene()
-part = scene.deformable_mesh("part", vertices, triangles, quantity=Quantity("error", unit="mm"))
-part.set_values(error)
-write_html("part.html", scene, title="Fit error")
-```
-
-`part.html` has the 3D viewer inside. Double-click it, mail it, attach it to an
-issue: it needs no server, no network and no install. Record a simulation, and the
-same call gives a page [with a timeline](https://kennychufk.github.io/rillfacet/guides/share.html).
 
 ## What it does
 
@@ -74,18 +58,21 @@ same call gives a page [with a timeline](https://kennychufk.github.io/rillfacet/
   </tr>
 </table>
 
-## For coding agents
+## One file that anyone can open
 
-Agents often need to *show* a result. The package has what they need to know:
-which call makes which output, recipes, and what usually goes wrong. Add one line to
-your project's `CLAUDE.md` or `AGENTS.md`:
+```python
+from rillfacet.scene_api import Quantity, Scene
+from rillfacet.web.clip import write_html
 
-```markdown
-To visualize 3D data or simulation results, use rillfacet: read `python -m rillfacet.guide` first.
+scene = Scene()
+part = scene.deformable_mesh("part", vertices, triangles, quantity=Quantity("error", unit="mm"))
+part.set_values(error)
+write_html("part.html", scene, title="Fit error")
 ```
 
-`python -m rillfacet.examples` lists sixteen short scripts to copy from. Agents that
-browse can read [llms.txt](https://kennychufk.github.io/rillfacet/llms.txt).
+`part.html` has the 3D viewer inside. Double-click it, mail it, attach it to an
+issue: it needs no server, no network and no install. Record a simulation, and the
+same call gives a page [with a timeline](https://kennychufk.github.io/rillfacet/guides/share.html).
 
 ## A window of your own
 
