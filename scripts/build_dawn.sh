@@ -3,7 +3,7 @@
 # Vulkan backend with X11 surfaces on Linux, Metal on macOS, D3D12 on Windows; installs a CMake package (find_package(Dawn)).
 # Needs the X11 dev headers, including libx11-xcb-dev.
 set -euo pipefail
-DAWN_COMMIT=${DAWN_COMMIT:-935d4b0d8799230665f048807c4df85252ab0449}
+DAWN_COMMIT=${DAWN_COMMIT:-ddf8ab753e5956880ede1a491493e5aa4e0d4049}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SRC=$ROOT/third_party/dawn-src
 BUILD=$ROOT/third_party/dawn-build
