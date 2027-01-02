@@ -38,6 +38,7 @@ export interface RigidObject<G = unknown> extends Drawn<G> {
   poseData: Float32Array; // 8 per segment: position, 0, rotation (xyzw)
   poseVersion: number;
   colors: Uint32Array; // packed, per segment
+  painted: (number | null)[]; // over `colors`, where given (setBodyColors)
   colorVersion: number;
 }
 
@@ -148,7 +149,7 @@ export abstract class SceneRenderer<G extends GpuKinds = GpuKinds> {
     const S = geo.numSegments;
     const r: RigidObject<G["rigid"]> = {
       kind: "rigid", name: o.name, id, geo, gpu: this.newRigid(geo), poseData: new Float32Array(8 * S), poseVersion: 0,
-      colors: new Uint32Array(S), colorVersion: 0, segmentKey: "", faceKey: "",
+      colors: new Uint32Array(S), painted: [], colorVersion: 0, segmentKey: "", faceKey: "",
     };
     for (let s = 0; s < S; s++) r.poseData[8 * s + 7] = 1; // identity rotations
     this.setColors(r, o.arrays.segment_colors);
@@ -326,6 +327,35 @@ export abstract class SceneRenderer<G extends GpuKinds = GpuKinds> {
     this.hiddenVersion++;
   }
 
+  // Colors (sRGB, 0..1) of a rigid mesh's segments over those of the scene and
+  // its frames; null or missing: the scene's. False: no such rigid mesh.
+  setBodyColors(name: string, colors: readonly (ArrayLike<number> | null)[]): boolean {
+    const o = this.objects.get(name);
+    if (o?.kind !== "rigid") return false;
+    o.painted = colors.map((c) => c && packColor(c[0], c[1], c[2]));
+    o.colorVersion++;
+    return true;
+  }
+
+  // Hides these segments of a rigid mesh and shows its others. False: no such
+  // rigid mesh.
+  setHiddenBodies(name: string, segments: Iterable<number>): boolean {
+    const o = this.objects.get(name);
+    if (o?.kind !== "rigid") return false;
+    o.geo.userHidden.fill(0);
+    for (const s of segments) o.geo.userHidden[s] = 1;
+    this.hiddenChanged();
+    return true;
+  }
+
+  // The object drawn at a device pixel of the last frame, and its segment if
+  // it is a rigid mesh. See-through objects are not in the id buffer.
+  async bodyAt(x: number, y: number): Promise<{ object: string; segment: number | null } | null> {
+    const [p] = await this.readIds(x, y, 1, 1);
+    const g = this.geoById(p.object);
+    return g ? { object: g.name, segment: this.kindOf(g.name) === "rigid" ? p.segment : null } : null;
+  }
+
   // Segment and face flags where they changed (Renderer::sync); every frame.
   protected syncFlags() {
     const angle = Math.max(this.settings.flatEdgeAngle, 0);
@@ -337,7 +367,7 @@ export abstract class SceneRenderer<G extends GpuKinds = GpuKinds> {
         o.segmentKey = segmentKey;
         const S = o.geo.numSegments, segs = new Uint32Array(2 * S);
         for (let s = 0; s < S; s++) {
-          if (o.kind === "rigid") segs[2 * s] = o.colors[s];
+          if (o.kind === "rigid") segs[2 * s] = o.painted[s] ?? o.colors[s];
           segs[2 * s + 1] = o.geo.segmentVisible(s) ? 0 : 1;
         }
         for (const s of sel?.segments ?? []) if (s < S) segs[2 * s + 1] |= 2;

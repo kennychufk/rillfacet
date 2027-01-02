@@ -6,6 +6,11 @@
 //   theme   "light" | "dark"; default: follows the page's background
 //   speed   playback speed (default 1)
 //   paused  do not start playing by itself
+//   hide    any of "grid", "shadow" (on the ground) and "bar", separated by spaces
+//   pickable  send `bodyclick` and `bodyhover`
+//
+// The page can color, hide and pick the bodies of a rigid mesh: bodies(),
+// setBodyColors(), setHiddenBodies(), pick().
 //
 // The element's children are its fallback (a video, a picture): shown when
 // WebGL2 is missing or the clip fails to load. It loads when it comes near the
@@ -45,8 +50,15 @@ function pageIsDark(el: Element): boolean {
   return getComputedStyle(document.documentElement).colorScheme === "dark";
 }
 
+// What is at a point of the picture. `body` is the index of a body of a rigid
+// mesh (instance * bodies per instance + body), `name` its name; both are null
+// for other objects.
+export interface Picked { object: string; body: number | null; name: string | null }
+
+type BodyColors = readonly (ArrayLike<number> | null)[];
+
 export class ClipElement extends HTMLElement {
-  static observedAttributes = ["src", "theme"];
+  static observedAttributes = ["src", "theme", "hide"];
   renderer: GLRenderer | null = null;
   replay: Replay | null = null;
   private wrap: HTMLElement;
@@ -75,6 +87,12 @@ export class ClipElement extends HTMLElement {
   private raf = 0;
   private last = 0;
   private cleanup: (() => void)[] = [];
+  // What the page set, by object: kept here because renderers come and go.
+  private colors = new Map<string, BodyColors>();
+  private hiddenBodies = new Map<string, number[]>();
+  private hovered: Picked | null = null;
+  private hoverAt: [number, number] | null = null; // where to look next
+  private hovering = false; // a look is under way
 
   constructor() {
     super();
@@ -118,6 +136,91 @@ export class ClipElement extends HTMLElement {
   get currentTime() { return this.t; }
   set currentTime(t: number) { this.seek(t); }
 
+  // -- bodies -----------------------------------------------------------------
+
+  // Names of a rigid mesh's bodies, by index; empty until the clip is loaded.
+  bodies(object: string): string[] {
+    const o = this.replay?.msg.scene.objects.find((x) => x.name === object && x.kind === "rigid_mesh");
+    if (!o) return [];
+    const { instances, body_names, instance_names } = o.attrs as { instances: number; body_names: string[]; instance_names: string[] };
+    return instances === 1 ? [...body_names] : instance_names.flatMap((k) => body_names.map((b) => `${k}/${b}`));
+  }
+
+  // Colors of a rigid mesh's bodies, [r, g, b] each (sRGB, 0..1), in place of
+  // the recorded ones; null for a body, or for all: as recorded. Replaces the
+  // colors set before. Kept until `src` changes.
+  setBodyColors(object: string, colors: BodyColors | null) {
+    this.colors.set(object, [...(colors ?? [])]);
+    this.applyColors(object);
+    this.redraw();
+  }
+
+  // Hides these bodies of a rigid mesh and shows its others. Kept until `src`
+  // changes.
+  setHiddenBodies(object: string, bodies: Iterable<number>) {
+    this.hiddenBodies.set(object, [...bodies]);
+    this.applyHidden(object);
+    this.redraw();
+  }
+
+  // What the last drawn frame shows at a point of the window (clientX and
+  // clientY of a pointer event). Null: nothing, the ground or a see-through
+  // object, or the clip is not loaded.
+  async pick(clientX: number, clientY: number): Promise<Picked | null> {
+    const c = this.canvas, box = c.getBoundingClientRect();
+    const x = (clientX - box.left) / box.width, y = (clientY - box.top) / box.height;
+    if (!this.renderer || !(x >= 0 && x < 1 && y >= 0 && y < 1)) return null;
+    const hit = await this.renderer.bodyAt(Math.floor(x * c.width), Math.floor(y * c.height));
+    return hit && { object: hit.object, body: hit.segment, name: hit.segment === null ? null : this.bodies(hit.object)[hit.segment] };
+  }
+
+  private applyColors(object: string) {
+    if (this.renderer && !this.renderer.setBodyColors(object, this.colors.get(object)!)) this.notRigid(object);
+  }
+
+  private applyHidden(object: string) {
+    if (this.renderer && !this.renderer.setHiddenBodies(object, this.hiddenBodies.get(object)!)) this.notRigid(object);
+  }
+
+  private notRigid(object: string) {
+    console.warn(`rillfacet-clip: no rigid mesh "${object}" in this clip`);
+  }
+
+  private async tapped(e: PointerEvent) {
+    if (!this.hasAttribute("pickable")) return;
+    this.dispatchEvent(new CustomEvent("bodyclick", { detail: await this.pick(e.clientX, e.clientY) }));
+  }
+
+  // One look at a time, then at the newest place: each waits for the GPU.
+  private async hover(e: PointerEvent) {
+    if (!this.hasAttribute("pickable") || e.pointerType === "touch" || e.buttons) return;
+    this.hoverAt = [e.clientX, e.clientY];
+    if (this.hovering) return;
+    this.hovering = true;
+    try {
+      while (this.hoverAt) {
+        const at: [number, number] = this.hoverAt;
+        const p = await this.pick(...at);
+        if (!this.hoverAt) break; // left meanwhile
+        if (this.hoverAt === at) this.hoverAt = null;
+        this.setHovered(p);
+      }
+    } finally {
+      this.hovering = false;
+    }
+  }
+
+  private endHover() {
+    this.hoverAt = null;
+    this.setHovered(null);
+  }
+
+  private setHovered(p: Picked | null) {
+    if (p?.object === this.hovered?.object && p?.body === this.hovered?.body) return;
+    this.hovered = p;
+    this.dispatchEvent(new CustomEvent("bodyhover", { detail: p }));
+  }
+
   // -- lifecycle ------------------------------------------------------------
 
   connectedCallback() {
@@ -158,7 +261,10 @@ export class ClipElement extends HTMLElement {
 
   attributeChangedCallback(name: string) {
     if (name === "theme") return this.updateTheme();
+    if (name === "hide") return this.updateHide();
     this.free();
+    this.colors.clear();
+    this.hiddenBodies.clear();
     this.replay = this.loading = null;
     this.t = 0;
     this.wrap.classList.remove("failed");
@@ -183,6 +289,9 @@ export class ClipElement extends HTMLElement {
     this.orbit.onChange = () => this.redraw();
     this.orbit.onReset = () => this.resetView(true);
     this.orbit.onBlockedWheel = () => this.showHint(`${/Mac|iP/.test(navigator.platform) ? "\u2318" : "Ctrl"} + scroll to zoom`);
+    this.orbit.onTap = (e) => void this.tapped(e);
+    c.addEventListener("pointermove", (e) => void this.hover(e));
+    for (const t of ["pointerdown", "pointerleave"]) c.addEventListener(t, () => this.endHover());
     c.addEventListener("webglcontextlost", (e) => {
       e.preventDefault();
       if (c !== this.canvas || !this.renderer) return; // freed by us
@@ -196,6 +305,7 @@ export class ClipElement extends HTMLElement {
     if (!this.renderer) return;
     const r = this.renderer;
     this.renderer = null;
+    this.endHover();
     r.destroy();
     this.newCanvas(); // a canvas has one context for life
   }
@@ -214,9 +324,12 @@ export class ClipElement extends HTMLElement {
       renderer.maxPixelRatio = 2;
       renderer.camera = this.camera;
       renderer.setScene(replay.msg.scene.objects);
+      for (const o of this.colors.keys()) this.applyColors(o);
+      for (const o of this.hiddenBodies.keys()) this.applyHidden(o);
       replay.resetCache();
       this.stale = true;
       this.updateTheme();
+      this.updateHide();
       this.canvas.setAttribute("aria-label", this.getAttribute("label") ?? "3D view of a simulation");
       this.scrub.max = String(this.duration);
       if (first) {
@@ -276,6 +389,13 @@ export class ClipElement extends HTMLElement {
     const dark = attr === "dark" || (attr !== "light" && pageIsDark(this));
     this.stage.classList.toggle("light", !dark);
     if (this.renderer) this.renderer.settings.theme = dark ? "dark" : "light";
+    this.redraw();
+  }
+
+  private updateHide() {
+    const hide = new Set((this.getAttribute("hide") ?? "").split(/\s+/));
+    this.stage.classList.toggle("nobar", hide.has("bar"));
+    if (this.renderer) Object.assign(this.renderer.settings, { grid: !hide.has("grid"), groundShadow: !hide.has("shadow") });
     this.redraw();
   }
 

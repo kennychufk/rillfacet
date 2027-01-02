@@ -13,10 +13,12 @@ import { type Camera, ORBIT_SPEED } from "../math";
 const ZOOM_PER_PIXEL = 0.002; // wheel: a notch of 100 px is about 20 %
 const PINCH_GAIN = 5; // trackpad pinches send small ctrl + wheel deltas
 const TAP_MS = 300, TAP_PX = 12;
+const CLICK_PX = 4; // a mouse is steadier than a finger
 
 export class Orbit {
   onChange: () => void = () => {};
   onReset: () => void = () => {};
+  onTap: (e: PointerEvent) => void = () => {}; // a click or tap that is not the second of a double one
   onBlockedWheel: () => void = () => {};
   private pointers = new Map<number, { x: number; y: number }>();
   private mode: "orbit" | "pan" | "zoom" = "orbit";
@@ -65,7 +67,7 @@ export class Orbit {
     const p = this.pointers.get(e.pointerId), cam = this.camera();
     if (!p || !cam) return;
     const dx = e.clientX - p.x, dy = e.clientY - p.y;
-    if (Math.hypot(e.clientX - this.down.x, e.clientY - this.down.y) > TAP_PX) this.down.moved = true;
+    if (Math.hypot(e.clientX - this.down.x, e.clientY - this.down.y) > (e.pointerType === "touch" ? TAP_PX : CLICK_PX)) this.down.moved = true;
     // A finger may be about to scroll the page: wait until it has moved.
     if (this.pointers.size === 1 && (this.down.moved || e.pointerType !== "touch")) {
       if (this.mode === "orbit") this.turn(dx, dy);
@@ -97,7 +99,10 @@ export class Orbit {
     if (e.timeStamp - l.t < TAP_MS && Math.hypot(e.clientX - l.x, e.clientY - l.y) < TAP_PX) {
       this.lastTap = { t: -Infinity, x: 0, y: 0 };
       this.onReset();
-    } else this.lastTap = { t: e.timeStamp, x: e.clientX, y: e.clientY };
+    } else {
+      this.lastTap = { t: e.timeStamp, x: e.clientX, y: e.clientY };
+      this.onTap(e);
+    }
   }
 
   private wheel(e: WheelEvent) {

@@ -4,7 +4,12 @@
 """
 
 import base64
+import json
+import os
+import pathlib
 import re
+import shutil
+import subprocess
 
 import numpy as np
 import pytest
@@ -173,3 +178,129 @@ def test_html_of_a_clip_file_keeps_its_bytes(tmp_path):
     assert p.with_suffix(".rfclip").read_bytes() == before
     with pytest.raises(ValueError, match="theme"):
         write_html(tmp_path / "c.html", clip, theme="blue")
+
+
+# Resolves to what the page saw; `px` reads the picture at a point of the window.
+_BODIES_JS = """(async () => {
+  const clip = document.querySelector("rillfacet-clip"), out = {};
+  if (!clip.renderer) throw new Error("not ready");
+  const frames = async () => { for (let k = 0; k < 4; k++) await new Promise((r) => requestAnimationFrame(r)); };
+  const canvas = () => clip.shadowRoot.querySelector("canvas");
+  const px = (x, y) => {
+    clip.renderer.render();   // the drawing buffer is only valid right after
+    const c = document.createElement("canvas");
+    [c.width, c.height] = [canvas().width, canvas().height];
+    const g = c.getContext("2d");
+    g.drawImage(canvas(), 0, 0);
+    return [...g.getImageData(x, y, 1, 1).data.slice(0, 3)];
+  };
+  const events = [];
+  for (const t of ["bodyclick", "bodyhover"]) clip.addEventListener(t, (e) => events.push([t, e.detail && e.detail.name]));
+  const send = async (type, x, y, buttons = 0) => {
+    canvas().setPointerCapture = () => {};   // no real pointer to capture
+    canvas().dispatchEvent(new PointerEvent(type, { clientX: x, clientY: y, buttons, pointerId: 1, pointerType: "mouse", bubbles: true }));
+    await new Promise((r) => setTimeout(r, 100));
+  };
+  const [L, R, Y] = [200, 400, 200];
+  await frames();
+  out.names = clip.bodies("bodies");
+  out.left = await clip.pick(L, Y);
+  out.right = await clip.pick(R, Y);
+  out.empty = await clip.pick(300, 20);
+  out.outside = await clip.pick(-5, 20);
+  out.bar = getComputedStyle(clip.shadowRoot.querySelector(".bar")).display;
+  out.recorded = px(L, Y);
+
+  await send("pointermove", L, Y);
+  await send("pointermove", L + 2, Y);
+  await send("pointermove", R, Y);
+  await send("pointerdown", R, Y, 1);
+  await send("pointerup", R, Y);
+  await send("pointerdown", L, Y, 1);
+  await send("pointermove", L + 2, Y, 1);
+  await send("pointermove", L + 9, Y, 1);
+  await send("pointermove", L, Y, 1);
+  await send("pointerup", L, Y);              // a drag
+  out.events = events.splice(0);
+
+  clip.setBodyColors("bodies", [[0, 0, 1]]);
+  clip.currentTime = clip.duration;          // its frames have recorded colors
+  await frames();
+  out.painted = px(L, Y);
+  clip.setHiddenBodies("bodies", [1]);
+  await frames();
+  out.hidden = await clip.pick(R, Y);
+
+  const parent = clip.parentNode, old = clip.renderer;
+  clip.remove();
+  const ready = new Promise((r) => clip.addEventListener("ready", r, { once: true }));
+  parent.append(clip);
+  await ready;
+  await frames();
+  out.rebuilt = clip.renderer !== old;
+  out.kept = [px(L, Y), await clip.pick(R, Y)];
+
+  clip.setBodyColors("bodies", null);
+  clip.setHiddenBodies("bodies", []);
+  await frames();
+  out.reset = [px(L, Y), (await clip.pick(R, Y)).name];
+  return out;
+})()"""
+
+
+@needs_embed
+@pytest.mark.skipif(not (shutil.which("chromium") and shutil.which("node") and os.environ.get("DISPLAY")),
+                    reason="needs Chromium, Node and a display")
+def test_a_page_colors_hides_and_picks_bodies(tmp_path):
+    """In Chromium: also over recorded colors, and after the renderer was freed."""
+    sc, rec = Scene(), Recorder()
+    v, t = box_mesh([[-1.5, 0, 0], [0.5, 0, 0]], [[-0.5, 1, 1], [1.5, 1, 1]])
+    m = sc.rigid_mesh("bodies", v, np.repeat([0, 1], 8), t, [0, 12, 24],
+                      body_names=["left", "right"], colors=[[1, 0, 0], [0, 1, 0]])
+    sc.look_at((0, -6, 0.5), (0, 0, 0.5))
+    poses = np.zeros((1, 2, 7), np.float32)
+    poses[..., 6] = 1
+    m.set_poses(poses)
+    sc.add_backend(rec)
+    rec.start(sc)
+    for k in range(1, 11):
+        rec.tick(k)
+        m.set_segment_colors(np.array([[1, 0, 0], [0, 1 - 0.01 * k, 0]], np.float32))
+    page = write_html(tmp_path / "a.html", rec.finish(), tick_seconds=0.1, theme="light")
+    html = page.read_text("utf-8")
+    html = html.replace("<rillfacet-clip ", '<rillfacet-clip paused pickable hide="grid shadow bar" ', 1)
+    page.write_text(html, "utf-8")
+    jobs = tmp_path / "jobs.json"
+    jobs.write_text(json.dumps([dict(url="PAGE", expr=_BODIES_JS, width=600, height=400)]))
+    import http.server
+    import threading
+
+    class Handler(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *a):
+            super().__init__(*a, directory=str(tmp_path))
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    jobs.write_text(jobs.read_text().replace("PAGE", f"http://127.0.0.1:{srv.server_address[1]}/a.html", 1))
+    shots = pathlib.Path(__file__).parents[1] / "web" / "tools" / "shots.mjs"
+    try:
+        r = subprocess.run(["node", str(shots), str(jobs)], capture_output=True, text=True, timeout=120)
+    finally:
+        srv.shutdown()
+    assert r.returncode == 0, r.stdout + r.stderr
+    out = json.loads(r.stdout)["value"]
+
+    left, right = (dict(object="bodies", body=i, name=n) for i, n in enumerate(["left", "right"]))
+    red, blue = (lambda c: c[0] > c[2] + 50), (lambda c: c[2] > c[0] + 50)
+    assert out["names"] == ["left", "right"]
+    assert (out["left"], out["right"], out["empty"], out["outside"]) == (left, right, None, None)
+    assert out["bar"] == "none"
+    assert out["events"] == [["bodyhover", "left"], ["bodyhover", "right"], ["bodyhover", None],
+                             ["bodyclick", "right"]]
+    assert red(out["recorded"]) and blue(out["painted"])
+    assert out["hidden"] is None
+    assert out["rebuilt"] and blue(out["kept"][0]) and out["kept"][1] is None
+    assert red(out["reset"][0]) and out["reset"][1] == "right"

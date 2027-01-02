@@ -70,6 +70,8 @@ print(embed_dir())                       # copy this folder next to your page, a
 | `theme` | `light` or `dark`; by default that of the page behind it |
 | `speed` | 1 is real time |
 | `paused` | do not start by itself |
+| `hide` | any of `grid`, `shadow` (on the ground) and `bar` (play, time, fullscreen), separated by spaces |
+| `pickable` | send the events `bodyclick` and `bodyhover`, see [below](#bodies-and-your-page) |
 
 A page can hold many. Each loads when it comes near the screen, plays while it is
 visible, and frees its memory when it is far away.
@@ -77,6 +79,46 @@ visible, and frees its memory when it is far away.
 Readers drag to orbit, drag with the right button or Shift to pan, and
 double-click to reset. The plain wheel scrolls the page; Ctrl or Cmd + wheel
 zooms. On a phone one finger orbits, two pan and zoom.
+
+### Bodies and your page
+
+A page can color, hide and pick the bodies of a `rigid_mesh`, for example to link
+a parts list to a 3D view:
+
+```html
+<rillfacet-clip src="parts.rfclip" paused pickable hide="grid bar"></rillfacet-clip>
+<p id="name"></p>
+<script>
+  const clip = document.querySelector("rillfacet-clip");
+  clip.addEventListener("bodyclick", ({ detail }) => {
+    document.getElementById("name").textContent = detail?.name ?? "";
+    clip.setBodyColors("parts", clip.bodies("parts").map((_, i) => i === detail?.body ? [0.9, 0.35, 0.05] : null));
+  });
+</script>
+```
+
+`"parts"` is the name given to `scene.rigid_mesh`. A body is its index there; with
+several instances it is `instance * bodies + body`.
+
+| Method | |
+|---|---|
+| `bodies(object)` | the names of the bodies, by index; empty until the clip is loaded |
+| `setBodyColors(object, colors)` | one `[r, g, b]` (sRGB, 0 to 1) per body; `null` for a body, or for all, is the recorded color |
+| `setHiddenBodies(object, bodies)` | hides these bodies and shows all others |
+| `await pick(clientX, clientY)` | what is drawn at a point of the window, or `null` |
+
+`pick` gives `{object, body, name}`, and so does the `detail` of the events.
+`body` and `name` are `null` for objects that are not a `rigid_mesh`. All of it is
+`null` for the ground, for nothing and for see-through objects.
+
+| Event | When |
+|---|---|
+| `ready` | the clip is loaded; again each time it comes back near the screen |
+| `bodyclick` | a click or tap; not a drag, nor the second click of a double-click |
+| `bodyhover` | the pointer moved to another body, or off them; not for touch |
+
+The methods exist once the script has run: call them from `ready` or later. Colors
+and hidden bodies stay until `src` changes, also while the clip is unloaded.
 
 ## How big is it?
 

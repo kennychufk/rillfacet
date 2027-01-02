@@ -13,7 +13,10 @@ viewer behind `<rillfacet-clip>` and `write_html` (`web/src/embed/`).
 WebGPU is the reference. `web/src/renderer.ts` uses the WGSL files of the native
 viewer. `web/src/gl/` ports its passes to WebGL2, with GLSL versions of the
 shaders. Both extend `web/src/scene.ts`, which holds the scene, the flags and the
-overlays. The clip viewer uses the WebGL2 renderer with the Studio style.
+overlays. The clip viewer uses the WebGL2 renderer with the Studio style. What a
+page sets on it (body colors, hidden bodies) is kept by the element
+(`embed/element.ts`), which frees its renderer while the clip is far away, and goes
+through `web/src/scene.ts`, so both renderers support it.
 
 After a change in `shaders/`, port it to `web/src/gl/shaders/`, then compare:
 

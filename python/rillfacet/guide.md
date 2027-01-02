@@ -93,6 +93,9 @@ viewer.stop_recording()
 - Many copies of one system: `rigid_mesh(..., instances=E, offsets=grid)`, with
   poses `[E, B, 7]` and `offsets` `[E, 3]`.
 - A see-through reference: `obj.set_display(opacity=0.35)`.
+- A web page that reacts to its bodies (a parts list beside a 3D view): `write_clip`
+  and `<rillfacet-clip pickable>`, with `setBodyColors`, `setHiddenBodies` and the
+  event `bodyclick`. See "Share results" in the docs.
 - Arrows in a page: `scene.curves` with nodes `[start, end, start, end, ...]` and
   edges `[[0, 1], [2, 3], ...]`. Arrowheads (`add_vectors`), filled cuts through
   solids (`add_volume` + `settings.slice`) and textures on meshes need the native
